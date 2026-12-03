@@ -60,23 +60,75 @@ pub(crate) trait WotsParams: HashSuite {
     type WotsMsgLen: ArraySize; // Number of chunks in a WOTS message. Must equal 2 * Self::N
     type WotsSigLen: ArraySize + Debug + Eq; // Number of chunks in a WOTS signature. Must equal WotsSigLen + CK_LEN;
 
-    /// Algorithm 4
-    fn wots_chain(
+    /// Algorithm 4, applied to every chain of one WOTS+ key at once.
+    ///
+    /// Chain `i` starts from `x[i]` at position `start[i]` and advances
+    /// `steps[i]` times, leaving its result in `x[i]`. All chains take step
+    /// `j` together, so the hash suite can compute their independent `F`
+    /// calls in parallel. The chain positions come from the message digits,
+    /// which are public.
+    fn wots_chains(
         &self,
-        x: &Array<u8, Self::N>,
-        i: u32,
-        s: u32,
+        x: &mut Array<Array<u8, Self::N>, Self::WotsSigLen>,
+        start: &Array<u32, Self::WotsSigLen>,
+        steps: &Array<u32, Self::WotsSigLen>,
         adrs: &address::WotsHash,
-    ) -> Array<u8, Self::N> {
-        debug_assert!(i + s < 1 << LOG_W, "Invalid wots_chain index");
-
-        let mut tmp = x.clone(); //TODO: no clone
-        let mut adrs = adrs.clone(); // TODO: no clone
-        for j in i..(i + s) {
-            adrs.hash_adrs.set(j);
-            tmp = self.f(&adrs, &tmp); // TODO: overwrite existing buffer
+    ) {
+        let mut active = Array::<usize, Self::WotsSigLen>::default();
+        let mut chain_adrs =
+            Array::<address::WotsHash, Self::WotsSigLen>::from_fn(|_| adrs.clone());
+        let mut input = Array::<Array<u8, Self::N>, Self::WotsSigLen>::default();
+        let mut output = Array::<Array<u8, Self::N>, Self::WotsSigLen>::default();
+        for j in 0..W - 1 {
+            let mut count = 0;
+            for i in 0..Self::WotsSigLen::USIZE {
+                debug_assert!(start[i] + steps[i] < W, "Invalid wots_chain index");
+                if start[i] <= j && j < start[i] + steps[i] {
+                    active[count] = i;
+                    chain_adrs[count]
+                        .chain_adrs
+                        .set(i.try_into().expect("i is less than 2^32"));
+                    chain_adrs[count].hash_adrs.set(j);
+                    input[count].clone_from(&x[i]);
+                    count += 1;
+                }
+            }
+            self.f_many(&chain_adrs[..count], &input[..count], &mut output[..count]);
+            for (&i, out) in active[..count].iter().zip(&output[..count]) {
+                x[i].clone_from(out);
+            }
         }
-        tmp
+    }
+
+    /// Generates the secret value of every chain of one WOTS+ key.
+    fn wots_sk_gen(
+        &self,
+        sk_seed: &SkSeed<Self::N>,
+        adrs: &address::WotsHash,
+    ) -> Array<Array<u8, Self::N>, Self::WotsSigLen> {
+        let prf_adrs = adrs.prf_adrs();
+        let sk_adrs = Array::<address::WotsPrf, Self::WotsSigLen>::from_fn(|i| {
+            let mut sk_adrs = prf_adrs.clone();
+            sk_adrs
+                .chain_adrs
+                .set(i.try_into().expect("i is less than 2^32"));
+            sk_adrs
+        });
+        let mut sk = Array::<Array<u8, Self::N>, Self::WotsSigLen>::default();
+        self.prf_sk_many(sk_seed, &sk_adrs, &mut sk);
+        sk
+    }
+
+    /// The base-`W` digits of a message followed by those of its checksum
+    /// (Algorithm 6 lines 1 to 10).
+    fn wots_digits(m: &Array<u8, Self::N>) -> Array<u32, Self::WotsSigLen> {
+        let msg = base_2b::<Self::WotsMsgLen, U<LOG_W>>(m.as_slice());
+        let csum = msg.iter().map(|&x| (1 << LOG_W) - 1 - x).sum::<u16>() << 4; // Algorithm 6 Line 9
+
+        let csum_bytes = csum.to_be_bytes();
+        let csum_chunks = base_2b::<U<CK_LEN>, U<LOG_W>>(&csum_bytes);
+        let mut msg_csum = msg.iter().chain(csum_chunks.iter());
+        Array::from_fn(|_| u32::from(*msg_csum.next().expect("WotsSigLen digits")))
     }
 
     /// Algorithm 5
@@ -85,18 +137,14 @@ pub(crate) trait WotsParams: HashSuite {
         sk_seed: &SkSeed<Self::N>,
         adrs: &address::WotsHash,
     ) -> Array<u8, Self::N> {
-        let mut adrs = adrs.clone();
-        let mut sk_adrs = adrs.prf_adrs();
-
-        let tmp = Array::<Array<u8, Self::N>, Self::WotsSigLen>::from_fn(|i: usize| {
-            let i: u32 = i.try_into().expect("i is less than 2^32");
-            sk_adrs.chain_adrs.set(i);
-            adrs.chain_adrs.set(i);
-            let sk = self.prf_sk(sk_seed, &sk_adrs);
-            self.wots_chain(&sk, 0, (1 << LOG_W) - 1, &adrs)
-        });
-        let pk_adrs = adrs.pk_adrs();
-        self.t(&pk_adrs, &tmp)
+        let mut tmp = self.wots_sk_gen(sk_seed, adrs);
+        self.wots_chains(
+            &mut tmp,
+            &Array::from_fn(|_| 0),
+            &Array::from_fn(|_| W - 1),
+            adrs,
+        );
+        self.t(&adrs.pk_adrs(), &tmp)
     }
 
     // Algorithm 6
@@ -106,25 +154,13 @@ pub(crate) trait WotsParams: HashSuite {
         sk_seed: &SkSeed<Self::N>,
         adrs: &address::WotsHash,
     ) -> WotsSig<Self> {
-        let msg = base_2b::<Self::WotsMsgLen, U<LOG_W>>(m.as_slice());
-        let csum = msg.iter().map(|&x| (1 << LOG_W) - 1 - x).sum::<u16>() << 4; // Algorithm 6 Line 9
-
-        let csum_bytes = csum.to_be_bytes();
-        let csum_chunks = base_2b::<U<CK_LEN>, U<LOG_W>>(&csum_bytes);
-        let mut msg_csum = msg.iter().chain(csum_chunks.iter());
-
-        let mut adrs = adrs.clone();
-        let mut sk_adrs = adrs.prf_adrs();
-
-        let sig = Array::<Array<u8, Self::N>, Self::WotsSigLen>::from_fn(|i: usize| {
-            let i: u32 = i.try_into().expect("i is less than 2^32");
-            sk_adrs.chain_adrs.set(i);
-            adrs.chain_adrs.set(i);
-
-            let sk = self.prf_sk(sk_seed, &sk_adrs);
-            self.wots_chain(&sk, 0, u32::from(*msg_csum.next().unwrap()), &adrs)
-        });
-
+        let mut sig = self.wots_sk_gen(sk_seed, adrs);
+        self.wots_chains(
+            &mut sig,
+            &Array::from_fn(|_| 0),
+            &Self::wots_digits(m),
+            adrs,
+        );
         WotsSig(sig)
     }
 
@@ -134,19 +170,14 @@ pub(crate) trait WotsParams: HashSuite {
         m: &Array<u8, Self::N>,
         adrs: &address::WotsHash,
     ) -> Array<u8, Self::N> {
-        let msg = base_2b::<Self::WotsMsgLen, U<LOG_W>>(m.as_slice());
-        let csum = msg.iter().map(|&x| (1 << LOG_W) - 1 - x).sum::<u16>() << 4; // TODO: remove magic 4
-        let csum_bytes = csum.to_be_bytes();
-        let csum_chunks = base_2b::<U<CK_LEN>, U<LOG_W>>(&csum_bytes);
-        let mut msg_csum = msg.iter().chain(csum_chunks.iter());
-
-        let mut adrs = adrs.clone();
-        let tmp = Array::<Array<u8, Self::N>, Self::WotsSigLen>::from_fn(|i: usize| {
-            adrs.chain_adrs
-                .set(i.try_into().expect("i is less than 2^32"));
-            let msg_i = u32::from(*msg_csum.next().unwrap());
-            self.wots_chain(&sig.0[i], msg_i, W - 1 - msg_i, &adrs)
-        });
+        let digits = Self::wots_digits(m);
+        let mut tmp = sig.0.clone();
+        self.wots_chains(
+            &mut tmp,
+            &digits,
+            &Array::from_fn(|i| W - 1 - digits[i]),
+            adrs,
+        );
         self.t(&adrs.pk_adrs(), &tmp)
     }
 }
