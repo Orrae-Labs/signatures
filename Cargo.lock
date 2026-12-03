@@ -1280,7 +1280,7 @@ dependencies = [
 [[package]]
 name = "shake"
 version = "0.1.0"
-source = "git+https://github.com/Orrae-Labs/XOFs?branch=shake-digest-xof-many#758a2c5e78e7f8c19eb100b245f45eaea6c39f9f"
+source = "git+https://github.com/Orrae-Labs/XOFs?branch=shake-digest-xof-many#d9d27ed9a0147f5834f591817aabc4e988911796"
 dependencies = [
  "digest",
  "hybrid-array",
@@ -1409,7 +1409,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys",
