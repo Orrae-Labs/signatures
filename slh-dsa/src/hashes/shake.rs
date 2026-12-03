@@ -19,10 +19,35 @@ use typenum::U;
 ///
 /// Follows section 11.1 of FIPS-205
 #[derive(Debug, Clone)]
-pub struct Shake<N, M> {
+pub struct Shake<N: ArraySize, M> {
     _n: core::marker::PhantomData<N>,
     _m: core::marker::PhantomData<M>,
     cached_hasher: Shake256,
+    pk_seed: Array<u8, N>,
+}
+
+/// Messages hashed per call to [`Shake256::digest_xof_many`], bounding stack use.
+const BATCH: usize = 64;
+
+impl<N: ArraySize, M> Shake<N, M> {
+    /// Computes SHAKE256 of `message(i)` into `out[i]` for every `i`,
+    /// on the widest parallel Keccak backend available.
+    fn digest_many<'a, const K: usize>(
+        out: &mut [Array<u8, N>],
+        message: impl Fn(usize) -> [&'a [u8]; K],
+    ) {
+        for (chunk, outs) in out.chunks_mut(BATCH).enumerate() {
+            let base = chunk * BATCH;
+            let messages: [[&[u8]; K]; BATCH] = core::array::from_fn(|i| {
+                if i < outs.len() {
+                    message(base + i)
+                } else {
+                    [&[][..]; K]
+                }
+            });
+            Shake256::digest_xof_many(&messages[..outs.len()], outs);
+        }
+    }
 }
 
 impl<N: ArraySize, M: ArraySize> HashSuite for Shake<N, M>
@@ -38,6 +63,7 @@ where
             _n: core::marker::PhantomData,
             _m: core::marker::PhantomData,
             cached_hasher: Shake256::default().chain(pk_seed.as_ref()),
+            pk_seed: pk_seed.0.clone(),
         }
     }
 
@@ -126,6 +152,51 @@ where
         let mut output = Array::<u8, Self::N>::default();
         hasher.finalize_xof_into(&mut output);
         output
+    }
+
+    fn prf_sk_many<A: Address>(
+        &self,
+        sk_seed: &SkSeed<Self::N>,
+        adrs: &[A],
+        out: &mut [Array<u8, Self::N>],
+    ) {
+        debug_assert_eq!(adrs.len(), out.len());
+        Self::digest_many(out, |i| {
+            [self.pk_seed.as_slice(), adrs[i].as_ref(), sk_seed.as_ref()]
+        });
+    }
+
+    fn f_many<A: Address>(
+        &self,
+        adrs: &[A],
+        m: &[Array<u8, Self::N>],
+        out: &mut [Array<u8, Self::N>],
+    ) {
+        debug_assert_eq!(adrs.len(), m.len());
+        debug_assert_eq!(adrs.len(), out.len());
+        Self::digest_many(out, |i| {
+            [self.pk_seed.as_slice(), adrs[i].as_ref(), m[i].as_slice()]
+        });
+    }
+
+    fn h_many<A: Address>(
+        &self,
+        adrs: &[A],
+        left: &[Array<u8, Self::N>],
+        right: &[Array<u8, Self::N>],
+        out: &mut [Array<u8, Self::N>],
+    ) {
+        debug_assert_eq!(adrs.len(), left.len());
+        debug_assert_eq!(adrs.len(), right.len());
+        debug_assert_eq!(adrs.len(), out.len());
+        Self::digest_many(out, |i| {
+            [
+                self.pk_seed.as_slice(),
+                adrs[i].as_ref(),
+                left[i].as_slice(),
+                right[i].as_slice(),
+            ]
+        });
     }
 }
 
