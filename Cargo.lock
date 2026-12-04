@@ -758,7 +758,7 @@ dependencies = [
 [[package]]
 name = "keccak"
 version = "0.3.0-pre"
-source = "git+https://github.com/Orrae-Labs/sponges?branch=keccak-x86-avx512#4d0ecbef8b70c17e068db7adb16499383614ae3e"
+source = "git+https://github.com/Orrae-Labs/sponges?branch=keccak-x86-avx512#1a6b0cf74422a84f9ca37cbe96a8b1d0ac977423"
 dependencies = [
  "cfg-if",
  "cpufeatures",
@@ -1301,7 +1301,7 @@ dependencies = [
 [[package]]
 name = "shake"
 version = "0.2.0-pre"
-source = "git+https://github.com/Orrae-Labs/XOFs?branch=shake-keccak-0.3#cec5cc5b74af7e4f0fb3592a5864b1238f268340"
+source = "git+https://github.com/Orrae-Labs/XOFs?branch=shake-keccak-0.3#4c48fc07f5772020ea52e2a596b853536fe239d8"
 dependencies = [
  "digest",
  "hybrid-array",
@@ -1430,7 +1430,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys",
