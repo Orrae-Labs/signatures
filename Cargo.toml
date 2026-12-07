@@ -71,3 +71,8 @@ ml-dsa = { path = "./ml-dsa" }
 rfc6979 = { path = "./rfc6979" }
 slh-dsa = { path = "./slh-dsa" }
 xmss = { path = "./xmss" }
+# TEMP (Orrae Labs fork only, drop before proposing upstream): `shake` with
+# the `parallel` feature, until it is released.
+shake = { git = "https://github.com/Orrae-Labs/XOFs", branch = "shake-digest-xof-many" }
+# TEMP: `keccak` with the x86 parallel backends (Orrae-Labs/sponges stack).
+keccak = { git = "https://github.com/Orrae-Labs/sponges", branch = "keccak-x86-avx512" }

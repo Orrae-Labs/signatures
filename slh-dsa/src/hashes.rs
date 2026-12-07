@@ -60,6 +60,55 @@ pub(crate) trait HashSuite: Sized + Clone + Debug {
     /// Hash function that takes an N-byte input to an N-byte output
     /// Used for the WOTS+ chain function
     fn f(&self, adrs: &impl Address, m: &Array<u8, Self::N>) -> Array<u8, Self::N>;
+
+    /// Computes `out[i] = PRF(PK.seed, SK.seed, adrs[i])` for every `i`.
+    ///
+    /// The calls are independent, so a hash suite may compute them in parallel.
+    fn prf_sk_many<A: Address>(
+        &self,
+        sk_seed: &SkSeed<Self::N>,
+        adrs: &[A],
+        out: &mut [Array<u8, Self::N>],
+    ) {
+        debug_assert_eq!(adrs.len(), out.len());
+        for (adrs, out) in adrs.iter().zip(out) {
+            *out = self.prf_sk(sk_seed, adrs);
+        }
+    }
+
+    /// Computes `out[i] = F(PK.seed, adrs[i], m[i])` for every `i`.
+    ///
+    /// The calls are independent, so a hash suite may compute them in parallel.
+    fn f_many<A: Address>(
+        &self,
+        adrs: &[A],
+        m: &[Array<u8, Self::N>],
+        out: &mut [Array<u8, Self::N>],
+    ) {
+        debug_assert_eq!(adrs.len(), m.len());
+        debug_assert_eq!(adrs.len(), out.len());
+        for ((adrs, m), out) in adrs.iter().zip(m).zip(out) {
+            *out = self.f(adrs, m);
+        }
+    }
+
+    /// Computes `out[i] = H(PK.seed, adrs[i], left[i] || right[i])` for every `i`.
+    ///
+    /// The calls are independent, so a hash suite may compute them in parallel.
+    fn h_many<A: Address>(
+        &self,
+        adrs: &[A],
+        left: &[Array<u8, Self::N>],
+        right: &[Array<u8, Self::N>],
+        out: &mut [Array<u8, Self::N>],
+    ) {
+        debug_assert_eq!(adrs.len(), left.len());
+        debug_assert_eq!(adrs.len(), right.len());
+        debug_assert_eq!(adrs.len(), out.len());
+        for (((adrs, left), right), out) in adrs.iter().zip(left).zip(right).zip(out) {
+            *out = self.h(adrs, left, right);
+        }
+    }
 }
 
 #[cfg(test)]
