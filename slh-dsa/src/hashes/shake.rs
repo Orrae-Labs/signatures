@@ -19,17 +19,27 @@ use typenum::U;
 ///
 /// Follows section 11.1 of FIPS-205
 #[derive(Debug, Clone)]
-pub struct Shake<N: ArraySize, M> {
+pub struct Shake<N, M> {
     _n: core::marker::PhantomData<N>,
     _m: core::marker::PhantomData<M>,
     cached_hasher: Shake256,
-    pk_seed: Array<u8, N>,
+    /// `PK.seed` in its first `N` bytes. A fixed-size array, so the struct
+    /// needs no `N: ArraySize` bound.
+    pk_seed: [u8; MAX_N],
 }
+
+/// Largest `n` in FIPS 205 (Table 2).
+const MAX_N: usize = 32;
 
 /// Messages hashed per call to [`Shake256::digest_xof_many`], bounding stack use.
 const BATCH: usize = 64;
 
 impl<N: ArraySize, M> Shake<N, M> {
+    /// `PK.seed`, as given to `new_from_pk_seed`.
+    fn pk_seed(&self) -> &[u8] {
+        &self.pk_seed[..N::USIZE]
+    }
+
     /// Computes SHAKE256 of `message(i)` into `out[i]` for every `i`,
     /// on the widest parallel Keccak backend available.
     fn digest_many<'a, const K: usize>(
@@ -59,11 +69,14 @@ where
     type M = M;
 
     fn new_from_pk_seed(pk_seed: &PkSeed<Self::N>) -> Self {
+        const { assert!(N::USIZE <= MAX_N) };
+        let mut seed = [0u8; MAX_N];
+        seed[..N::USIZE].copy_from_slice(pk_seed.as_ref());
         Self {
             _n: core::marker::PhantomData,
             _m: core::marker::PhantomData,
             cached_hasher: Shake256::default().chain(pk_seed.as_ref()),
-            pk_seed: pk_seed.0.clone(),
+            pk_seed: seed,
         }
     }
 
@@ -162,7 +175,7 @@ where
     ) {
         debug_assert_eq!(adrs.len(), out.len());
         Self::digest_many(out, |i| {
-            [self.pk_seed.as_slice(), adrs[i].as_ref(), sk_seed.as_ref()]
+            [self.pk_seed(), adrs[i].as_ref(), sk_seed.as_ref()]
         });
     }
 
@@ -174,9 +187,7 @@ where
     ) {
         debug_assert_eq!(adrs.len(), m.len());
         debug_assert_eq!(adrs.len(), out.len());
-        Self::digest_many(out, |i| {
-            [self.pk_seed.as_slice(), adrs[i].as_ref(), m[i].as_slice()]
-        });
+        Self::digest_many(out, |i| [self.pk_seed(), adrs[i].as_ref(), m[i].as_slice()]);
     }
 
     fn h_many<A: Address>(
@@ -191,7 +202,7 @@ where
         debug_assert_eq!(adrs.len(), out.len());
         Self::digest_many(out, |i| {
             [
-                self.pk_seed.as_slice(),
+                self.pk_seed(),
                 adrs[i].as_ref(),
                 left[i].as_slice(),
                 right[i].as_slice(),
