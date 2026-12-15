@@ -92,6 +92,22 @@ pub(crate) trait HashSuite: Sized + Clone + Debug {
         }
     }
 
+    /// Computes `out[i] = T_l(PK.seed, adrs[i], m[i])` for every `i`.
+    ///
+    /// The calls are independent, so a hash suite may compute them in parallel.
+    fn t_many<A: Address, L: ArraySize>(
+        &self,
+        adrs: &[A],
+        m: &[Array<Array<u8, Self::N>, L>],
+        out: &mut [Array<u8, Self::N>],
+    ) {
+        debug_assert_eq!(adrs.len(), m.len());
+        debug_assert_eq!(adrs.len(), out.len());
+        for ((adrs, m), out) in adrs.iter().zip(m).zip(out) {
+            *out = self.t(adrs, m);
+        }
+    }
+
     /// Computes `out[i] = H(PK.seed, adrs[i], left[i] || right[i])` for every `i`.
     ///
     /// The calls are independent, so a hash suite may compute them in parallel.
