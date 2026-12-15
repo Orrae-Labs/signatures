@@ -756,6 +756,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "keccak"
+version = "0.3.0-pre"
+source = "git+https://github.com/Orrae-Labs/sponges?branch=keccak-par-lanes#f89855356355788a48465a2df5e1af8bd8b1f459"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -816,7 +825,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
- "shake",
+ "shake 0.1.0",
  "signature",
  "zeroize",
 ]
@@ -1273,7 +1282,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bc9bad02c26382724b2d2692c6f179285e4b54eeecd7968f52a50059c3c11759"
 dependencies = [
  "digest",
- "keccak",
+ "keccak 0.2.2",
  "sponge-cursor",
 ]
 
@@ -1284,7 +1293,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09057cb2149ad4cbd2da1e26b351f9a4c354219421229c69c3063e6f61947c4a"
 dependencies = [
  "digest",
- "keccak",
+ "keccak 0.2.2",
+ "sponge-cursor",
+]
+
+[[package]]
+name = "shake"
+version = "0.2.0-pre"
+source = "git+https://github.com/Orrae-Labs/XOFs?branch=shake-0.2-keccak-0.3#309f86130a4de52e94b32c79d4d399009ebce620"
+dependencies = [
+ "digest",
+ "keccak 0.3.0-pre",
  "sponge-cursor",
 ]
 
@@ -1327,7 +1346,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "shake",
+ "shake 0.2.0-pre",
  "signature",
  "typenum",
  "zerocopy",
@@ -1590,7 +1609,7 @@ dependencies = [
  "serde_json",
  "serdect",
  "sha2",
- "shake",
+ "shake 0.1.0",
  "signature",
  "spki",
  "subtle",
