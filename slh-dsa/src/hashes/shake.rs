@@ -11,8 +11,9 @@ use ::shake::Shake256;
 use const_oid::db::fips205;
 use digest::{ExtendableOutput, Update};
 use hybrid_array::typenum::consts::{U16, U30, U32};
-use hybrid_array::typenum::{U24, U34, U39, U42, U47, U49};
+use hybrid_array::typenum::{U24, U34, U39, U42, U47, U49, Unsigned};
 use hybrid_array::{Array, ArraySize};
+use keccak::{Backend, BackendClosure, Keccak, PLEN, ParLane, ParLanes1600, ParLanesFn1600};
 use typenum::U;
 
 /// Implementation of the component hash functions using SHAKE256
@@ -23,6 +24,158 @@ pub struct Shake<N, M> {
     _n: core::marker::PhantomData<N>,
     _m: core::marker::PhantomData<M>,
     cached_hasher: Shake256,
+    /// `PK.seed` in its first `N` bytes. A fixed-size array, so the struct
+    /// needs no `N: ArraySize` bound.
+    pk_seed: [u8; MAX_N],
+}
+
+/// Largest `n` in FIPS 205 (Table 2).
+const MAX_N: usize = 32;
+
+/// SHAKE256's rate in 64-bit words.
+const RATE_WORDS: usize = 136 / 8;
+
+impl<N: ArraySize, M> Shake<N, M> {
+    /// `PK.seed`, as given to `new_from_pk_seed`.
+    fn pk_seed(&self) -> &[u8] {
+        &self.pk_seed[..N::USIZE]
+    }
+
+    /// Computes SHAKE256 of `PK.seed || part(i, 0) || .. || part(i, parts - 1)`
+    /// into `out[i]` for every `i`, on the widest parallel Keccak backend
+    /// available.
+    ///
+    /// Part `p` must have the same length in every message, a multiple of 8:
+    /// true of every tweakable hash in FIPS 205 section 11.1, whose inputs
+    /// are `PK.seed`, a 32-byte address and `n`-byte values. Each group of
+    /// sponge states can then be built directly as lanes (word `w` of every
+    /// state side by side, the layout the parallel backends compute in),
+    /// with no per-state buffering or transposition.
+    fn digest_many<'a>(
+        &self,
+        out: &mut [Array<u8, N>],
+        parts: usize,
+        part: impl Fn(usize, usize) -> &'a [u8],
+    ) {
+        struct Closure<'a, N: ArraySize, F> {
+            pk_seed: &'a [u8],
+            out: &'a mut [Array<u8, N>],
+            parts: usize,
+            part: F,
+        }
+
+        impl<'a, N: ArraySize, F: Fn(usize, usize) -> &'a [u8]> BackendClosure for Closure<'_, N, F> {
+            // Inlined so the lane operations are compiled with the backend's
+            // target features.
+            #[allow(clippy::inline_always)]
+            #[inline(always)]
+            fn call_once<B: Backend>(self) {
+                let par_f1600 = B::get_par_lanes_f1600();
+                let width = B::ParSize1600::USIZE;
+                let mut sponge = Sponge::<B> {
+                    lanes: [B::ParLane1600::splat(0); PLEN],
+                    pos: 0,
+                    par_f1600,
+                };
+
+                for (group, outs) in self.out.chunks_mut(width).enumerate() {
+                    // States past the last message repeat it; their output is
+                    // discarded.
+                    let last = outs.len() - 1;
+                    let message = |state: usize| group * width + state.min(last);
+
+                    sponge.lanes = [B::ParLane1600::splat(0); PLEN];
+                    sponge.pos = 0;
+                    for word in words(self.pk_seed) {
+                        sponge.absorb(B::ParLane1600::splat(u64::from_le_bytes(*word)));
+                    }
+                    for part in 0..self.parts {
+                        let len = words((self.part)(message(0), part)).len();
+                        // Slices of exactly `len` words: no bounds checks below.
+                        let words: Array<&[[u8; 8]], B::ParSize1600> = Array::from_fn(|state| {
+                            &words((self.part)(message(state), part))[..len]
+                        });
+                        for word in 0..len {
+                            sponge.absorb(B::ParLane1600::from_fn(|state| {
+                                u64::from_le_bytes(words[state][word])
+                            }));
+                        }
+                    }
+                    // SHAKE's domain separator after the message, and the final
+                    // padding bit in the last byte of the block.
+                    sponge.xor(sponge.pos, B::ParLane1600::splat(0x1F));
+                    sponge.xor(RATE_WORDS - 1, B::ParLane1600::splat(1 << 63));
+                    par_f1600(&mut sponge.lanes);
+
+                    for (word, lane) in sponge.lanes[..N::USIZE / 8].iter().enumerate() {
+                        for (out, value) in outs.iter_mut().zip(lane.to_words()) {
+                            out.as_chunks_mut::<8>().0[word] = value.to_le_bytes();
+                        }
+                    }
+                }
+
+                // The states may derive from the secret seed: overwrite them,
+                // as dropping a `Shake256` does, and keep the writes.
+                #[cfg(feature = "zeroize")]
+                {
+                    sponge.lanes.fill(B::ParLane1600::splat(0));
+                    core::hint::black_box(&mut sponge.lanes);
+                }
+            }
+        }
+
+        // An output is read from the first `n / 8` lanes of one block.
+        const { assert!(N::USIZE % 8 == 0 && N::USIZE / 8 <= RATE_WORDS) };
+        Keccak::new().with_backend(Closure {
+            pk_seed: self.pk_seed(),
+            out,
+            parts,
+            part,
+        });
+    }
+}
+
+/// A byte string as 64-bit words.
+///
+/// # Panics
+/// If its length is not a multiple of 8.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn words(bytes: &[u8]) -> &[[u8; 8]] {
+    let (words, rest) = bytes.as_chunks::<8>();
+    assert!(rest.is_empty(), "hash inputs are whole 64-bit words");
+    words
+}
+
+/// SHAKE256 sponge states absorbing in parallel, held as lanes.
+///
+/// The methods are always inlined so that the lane operations are compiled
+/// with the backend's target features.
+struct Sponge<B: Backend> {
+    lanes: ParLanes1600<B>,
+    /// Index of the next lane of the block to absorb into.
+    pos: usize,
+    par_f1600: ParLanesFn1600<B>,
+}
+
+impl<B: Backend> Sponge<B> {
+    /// Absorbs one word of every message, permuting when the block is full.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn absorb(&mut self, lane: B::ParLane1600) {
+        self.xor(self.pos, lane);
+        self.pos += 1;
+        if self.pos == RATE_WORDS {
+            (self.par_f1600)(&mut self.lanes);
+            self.pos = 0;
+        }
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn xor(&mut self, i: usize, lane: B::ParLane1600) {
+        self.lanes[i] = self.lanes[i].xor(lane);
+    }
 }
 
 impl<N: ArraySize, M: ArraySize> HashSuite for Shake<N, M>
@@ -34,10 +187,14 @@ where
     type M = M;
 
     fn new_from_pk_seed(pk_seed: &PkSeed<Self::N>) -> Self {
+        const { assert!(N::USIZE <= MAX_N) };
+        let mut seed = [0u8; MAX_N];
+        seed[..N::USIZE].copy_from_slice(pk_seed.as_ref());
         Self {
             _n: core::marker::PhantomData,
             _m: core::marker::PhantomData,
             cached_hasher: Shake256::default().chain(pk_seed.as_ref()),
+            pk_seed: seed,
         }
     }
 
@@ -126,6 +283,64 @@ where
         let mut output = Array::<u8, Self::N>::default();
         hasher.finalize_xof_into(&mut output);
         output
+    }
+
+    fn prf_sk_many<A: Address>(
+        &self,
+        sk_seed: &SkSeed<Self::N>,
+        adrs: &[A],
+        out: &mut [Array<u8, Self::N>],
+    ) {
+        debug_assert_eq!(adrs.len(), out.len());
+        self.digest_many(out, 2, |i, part| match part {
+            0 => adrs[i].as_ref(),
+            _ => sk_seed.as_ref(),
+        });
+    }
+
+    fn f_many<A: Address>(
+        &self,
+        adrs: &[A],
+        m: &[Array<u8, Self::N>],
+        out: &mut [Array<u8, Self::N>],
+    ) {
+        debug_assert_eq!(adrs.len(), m.len());
+        debug_assert_eq!(adrs.len(), out.len());
+        self.digest_many(out, 2, |i, part| match part {
+            0 => adrs[i].as_ref(),
+            _ => m[i].as_slice(),
+        });
+    }
+
+    fn t_many<A: Address, L: ArraySize>(
+        &self,
+        adrs: &[A],
+        m: &[Array<Array<u8, Self::N>, L>],
+        out: &mut [Array<u8, Self::N>],
+    ) {
+        debug_assert_eq!(adrs.len(), m.len());
+        debug_assert_eq!(adrs.len(), out.len());
+        self.digest_many(out, 1 + L::USIZE, |i, part| match part {
+            0 => adrs[i].as_ref(),
+            _ => m[i][part - 1].as_slice(),
+        });
+    }
+
+    fn h_many<A: Address>(
+        &self,
+        adrs: &[A],
+        left: &[Array<u8, Self::N>],
+        right: &[Array<u8, Self::N>],
+        out: &mut [Array<u8, Self::N>],
+    ) {
+        debug_assert_eq!(adrs.len(), left.len());
+        debug_assert_eq!(adrs.len(), right.len());
+        debug_assert_eq!(adrs.len(), out.len());
+        self.digest_many(out, 3, |i, part| match part {
+            0 => adrs[i].as_ref(),
+            1 => left[i].as_slice(),
+            _ => right[i].as_slice(),
+        });
     }
 }
 
