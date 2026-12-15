@@ -71,3 +71,7 @@ ml-dsa = { path = "./ml-dsa" }
 rfc6979 = { path = "./rfc6979" }
 slh-dsa = { path = "./slh-dsa" }
 xmss = { path = "./xmss" }
+# TEMP (Orrae Labs fork only, drop before proposing upstream): `shake` 0.2,
+# which uses `keccak` 0.3, until both are released.
+shake = { git = "https://github.com/Orrae-Labs/XOFs", branch = "shake-0.2-keccak-0.3" }
+keccak = { git = "https://github.com/Orrae-Labs/sponges", branch = "keccak-par-lanes" }
