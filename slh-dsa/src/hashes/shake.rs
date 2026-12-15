@@ -1,8 +1,8 @@
 use core::fmt::Debug;
 
-use crate::address::Address;
+use crate::address::{self, Address};
 use crate::fors::ForsParams;
-use crate::hashes::HashSuite;
+use crate::hashes::{ChainTap, HashSuite};
 use crate::hypertree::HypertreeParams;
 use crate::wots::WotsParams;
 use crate::xmss::XmssParams;
@@ -70,13 +70,8 @@ impl<N: ArraySize, M> Shake<N, M> {
             #[allow(clippy::inline_always)]
             #[inline(always)]
             fn call_once<B: Backend>(self) {
-                let par_f1600 = B::get_par_lanes_f1600();
                 let width = B::ParSize1600::USIZE;
-                let mut sponge = Sponge::<B> {
-                    lanes: [B::ParLane1600::splat(0); PLEN],
-                    pos: 0,
-                    par_f1600,
-                };
+                let mut sponge = Sponge::<B>::new();
 
                 for (group, outs) in self.out.chunks_mut(width).enumerate() {
                     // States past the last message repeat it; their output is
@@ -84,8 +79,7 @@ impl<N: ArraySize, M> Shake<N, M> {
                     let last = outs.len() - 1;
                     let message = |state: usize| group * width + state.min(last);
 
-                    sponge.lanes = [B::ParLane1600::splat(0); PLEN];
-                    sponge.pos = 0;
+                    sponge.reset();
                     for word in words(self.pk_seed) {
                         sponge.absorb(B::ParLane1600::splat(u64::from_le_bytes(*word)));
                     }
@@ -101,24 +95,16 @@ impl<N: ArraySize, M> Shake<N, M> {
                             }));
                         }
                     }
-                    // SHAKE's domain separator after the message, and the final
-                    // padding bit in the last byte of the block.
-                    sponge.xor(sponge.pos, B::ParLane1600::splat(0x1F));
-                    sponge.xor(RATE_WORDS - 1, B::ParLane1600::splat(1 << 63));
-                    par_f1600(&mut sponge.lanes);
+                    sponge.finish();
 
-                    for (word, lane) in sponge.lanes[..N::USIZE / 8].iter().enumerate() {
-                        for (out, value) in outs.iter_mut().zip(lane.to_words()) {
-                            out.as_chunks_mut::<8>().0[word] = value.to_le_bytes();
-                        }
-                    }
+                    store_lanes::<B, N>(&sponge.lanes, outs, |_| true);
                 }
 
                 // The states may derive from the secret seed: overwrite them,
                 // as dropping a `Shake256` does, and keep the writes.
                 #[cfg(feature = "zeroize")]
                 {
-                    sponge.lanes.fill(B::ParLane1600::splat(0));
+                    sponge.reset();
                     core::hint::black_box(&mut sponge.lanes);
                 }
             }
@@ -132,6 +118,154 @@ impl<N: ArraySize, M> Shake<N, M> {
             parts,
             part,
         });
+    }
+
+    /// [`HashSuite::chain_many`] on the widest parallel Keccak backend
+    /// available: a group of chains takes all its steps in one backend call,
+    /// and between steps the values stay in the lanes they were squeezed to.
+    fn chain_lanes(
+        &self,
+        adrs: &mut [address::WotsHash],
+        x: &mut [Array<u8, N>],
+        start: u32,
+        steps: u32,
+        tap: Option<ChainTap<'_, N>>,
+    ) {
+        const { assert!(N::USIZE % 8 == 0 && N::USIZE / 8 <= RATE_WORDS) };
+        debug_assert_eq!(adrs.len(), x.len());
+        Keccak::new().with_backend(Chains {
+            pk_seed: self.pk_seed(),
+            adrs,
+            x,
+            start,
+            steps,
+            tap,
+        });
+    }
+}
+
+/// Words in an address.
+const ADRS_WORDS: usize = size_of::<address::WotsHash>() / 8;
+
+/// The arguments of [`Shake::chain_lanes`].
+struct Chains<'a, N: ArraySize> {
+    pk_seed: &'a [u8],
+    adrs: &'a mut [address::WotsHash],
+    x: &'a mut [Array<u8, N>],
+    start: u32,
+    steps: u32,
+    tap: Option<ChainTap<'a, N>>,
+}
+
+impl<N: ArraySize> BackendClosure for Chains<'_, N> {
+    // Inlined so the lane operations are compiled with the backend's target
+    // features.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn call_once<B: Backend>(mut self) {
+        let width = B::ParSize1600::USIZE;
+        let n_words = N::USIZE / 8;
+        let end = self.start + self.steps;
+        let mut sponge = Sponge::<B>::new();
+        let mut values = [B::ParLane1600::splat(0); MAX_N / 8];
+
+        let groups = self.adrs.chunks_mut(width).zip(self.x.chunks_mut(width));
+        for (group, (adrs, x)) in groups.enumerate() {
+            for adrs in adrs.iter_mut() {
+                adrs.hash_adrs.set(self.start);
+            }
+            let mut adrs_lanes: [_; ADRS_WORDS] =
+                core::array::from_fn(|word| load_lane::<B, _>(adrs, word));
+            for (word, lane) in values[..n_words].iter_mut().enumerate() {
+                *lane = load_lane::<B, _>(x, word);
+            }
+            let mut tap = self.tap.as_mut().map(|tap| {
+                let first = group * width;
+                (
+                    &tap.at[first..][..x.len()],
+                    &mut tap.kept[first..][..x.len()],
+                )
+            });
+
+            for j in self.start..=end {
+                if let Some((at, kept)) = &mut tap
+                    && at.contains(&j)
+                {
+                    store_lanes::<B, N>(&values, kept, |state| at[state] == j);
+                }
+                if j == end {
+                    break;
+                }
+
+                sponge.reset();
+                for word in words(self.pk_seed) {
+                    sponge.absorb(B::ParLane1600::splat(u64::from_le_bytes(*word)));
+                }
+                for lane in adrs_lanes.iter().chain(&values[..n_words]) {
+                    sponge.absorb(*lane);
+                }
+                sponge.finish();
+                values[..n_words].copy_from_slice(&sponge.lanes[..n_words]);
+
+                // A step changes only the hash address, by the same bits in
+                // every chain.
+                let delta = hash_adrs_delta(&adrs[0], j, j + 1);
+                for (lane, delta) in adrs_lanes.iter_mut().zip(delta) {
+                    *lane = lane.xor(B::ParLane1600::splat(delta));
+                }
+            }
+            store_lanes::<B, N>(&values, x, |_| true);
+        }
+
+        // The states derive from the secret seed: overwrite them, as dropping
+        // a `Shake256` does, and keep the writes.
+        #[cfg(feature = "zeroize")]
+        {
+            sponge.reset();
+            values.fill(B::ParLane1600::splat(0));
+            core::hint::black_box((&mut sponge.lanes, &mut values));
+        }
+    }
+}
+
+/// The bits of an address, as words, that differ between hash addresses
+/// `from` and `to`.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn hash_adrs_delta(adrs: &address::WotsHash, from: u32, to: u32) -> [u64; ADRS_WORDS] {
+    let (mut a, mut b) = (adrs.clone(), adrs.clone());
+    a.hash_adrs.set(from);
+    b.hash_adrs.set(to);
+    let (a, b) = (words(a.as_ref()), words(b.as_ref()));
+    core::array::from_fn(|word| u64::from_le_bytes(a[word]) ^ u64::from_le_bytes(b[word]))
+}
+
+/// Word `word` of each value of a group, as a lane. States past the last
+/// value repeat it.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn load_lane<B: Backend, T: AsRef<[u8]>>(values: &[T], word: usize) -> B::ParLane1600 {
+    let last = values.len() - 1;
+    B::ParLane1600::from_fn(|state| {
+        u64::from_le_bytes(words(values[state.min(last)].as_ref())[word])
+    })
+}
+
+/// Writes the first `n / 8` lanes to the outputs of a group: state `i` to
+/// `out[i]`, for every `i` that `wanted` accepts.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn store_lanes<B: Backend, N: ArraySize>(
+    lanes: &[B::ParLane1600],
+    out: &mut [Array<u8, N>],
+    wanted: impl Fn(usize) -> bool,
+) {
+    for (word, lane) in lanes[..N::USIZE / 8].iter().enumerate() {
+        for ((state, out), value) in out.iter_mut().enumerate().zip(lane.to_words()) {
+            if wanted(state) {
+                out.as_chunks_mut::<8>().0[word] = value.to_le_bytes();
+            }
+        }
     }
 }
 
@@ -159,6 +293,24 @@ struct Sponge<B: Backend> {
 }
 
 impl<B: Backend> Sponge<B> {
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            lanes: [B::ParLane1600::splat(0); PLEN],
+            pos: 0,
+            par_f1600: B::get_par_lanes_f1600(),
+        }
+    }
+
+    /// Starts a new message.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn reset(&mut self) {
+        self.lanes = [B::ParLane1600::splat(0); PLEN];
+        self.pos = 0;
+    }
+
     /// Absorbs one word of every message, permuting when the block is full.
     #[allow(clippy::inline_always)]
     #[inline(always)]
@@ -169,6 +321,18 @@ impl<B: Backend> Sponge<B> {
             (self.par_f1600)(&mut self.lanes);
             self.pos = 0;
         }
+    }
+
+    /// Pads the message and permutes: the first block of output is then in
+    /// the first [`RATE_WORDS`] lanes.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn finish(&mut self) {
+        // SHAKE's domain separator after the message, and the final padding
+        // bit in the last byte of the block.
+        self.xor(self.pos, B::ParLane1600::splat(0x1F));
+        self.xor(RATE_WORDS - 1, B::ParLane1600::splat(1 << 63));
+        (self.par_f1600)(&mut self.lanes);
     }
 
     #[allow(clippy::inline_always)]
@@ -310,6 +474,17 @@ where
             0 => adrs[i].as_ref(),
             _ => m[i].as_slice(),
         });
+    }
+
+    fn chain_many(
+        &self,
+        adrs: &mut [address::WotsHash],
+        x: &mut [Array<u8, Self::N>],
+        start: u32,
+        steps: u32,
+        tap: Option<ChainTap<'_, Self::N>>,
+    ) {
+        self.chain_lanes(adrs, x, start, steps, tap);
     }
 
     fn t_many<A: Address, L: ArraySize>(

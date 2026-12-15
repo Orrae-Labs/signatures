@@ -1,4 +1,8 @@
-use crate::{SkSeed, address, hashes::HashSuite, util::base_2b};
+use crate::{
+    SkSeed, address,
+    hashes::{ChainTap, HashSuite},
+    util::base_2b,
+};
 use core::fmt::Debug;
 use hybrid_array::{Array, ArraySize};
 use typenum::{Unsigned, generic_const_mappings::U};
@@ -147,12 +151,12 @@ pub(crate) trait WotsParams: HashSuite {
             core::array::from_fn(|_| adrs.prf_adrs());
         let mut hash_adrs: [address::WotsHash; WOTS_CHAINS] =
             core::array::from_fn(|_| adrs.clone());
-        // The chain values alternate between two buffers; only the references
-        // are swapped, so each step reads the words the previous step wrote.
-        let mut buffers: [[Array<u8, Self::N>; WOTS_CHAINS]; 2] =
-            core::array::from_fn(|_| core::array::from_fn(|_| Array::default()));
-        let [cur, next] = &mut buffers;
-        let (mut cur, mut next) = (cur, next);
+        let mut values: [Array<u8, Self::N>; WOTS_CHAINS] =
+            core::array::from_fn(|_| Array::default());
+        // Where each chain of the group passes through its signature value.
+        let mut at = [u32::MAX; WOTS_CHAINS];
+        let mut kept: [Array<u8, Self::N>; WOTS_CHAINS] =
+            core::array::from_fn(|_| Array::default());
 
         for base in (0..keys * len).step_by(WOTS_CHAINS) {
             let n = (keys * len - base).min(WOTS_CHAINS);
@@ -162,29 +166,25 @@ pub(crate) trait WotsParams: HashSuite {
                 prf_adrs[k].chain_adrs.set(to_u32(chain));
                 hash_adrs[k].key_pair_adrs.set(first + to_u32(key));
                 hash_adrs[k].chain_adrs.set(to_u32(chain));
+                at[k] = match &sign {
+                    Some((sign_key, digits, _)) if key == *sign_key => digits[chain],
+                    _ => u32::MAX,
+                };
             }
-            self.prf_sk_many(sk_seed, &prf_adrs[..n], &mut cur[..n]);
-            for j in 0..W {
-                if let Some((sign_key, digits, sig)) = &mut sign {
-                    for (k, value) in cur[..n].iter().enumerate() {
-                        let (key, chain) = position(base + k);
-                        if key == *sign_key && digits[chain] == j {
-                            sig[chain].clone_from(value);
-                        }
-                    }
-                }
-                if j == W - 1 {
-                    break;
-                }
-                for adrs in &mut hash_adrs[..n] {
-                    adrs.hash_adrs.set(j);
-                }
-                self.f_many(&hash_adrs[..n], &cur[..n], &mut next[..n]);
-                core::mem::swap(&mut cur, &mut next);
-            }
-            for (k, value) in cur[..n].iter().enumerate() {
+            self.prf_sk_many(sk_seed, &prf_adrs[..n], &mut values[..n]);
+            let tap = sign.is_some().then_some(ChainTap {
+                at: &at[..n],
+                kept: &mut kept[..n],
+            });
+            self.chain_many(&mut hash_adrs[..n], &mut values[..n], 0, W - 1, tap);
+            for (k, value) in values[..n].iter().enumerate() {
                 let (key, chain) = position(base + k);
                 ends[key][chain].clone_from(value);
+                if let Some((_, _, sig)) = &mut sign
+                    && at[k] != u32::MAX
+                {
+                    sig[chain].clone_from(&kept[k]);
+                }
             }
         }
 
