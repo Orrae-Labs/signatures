@@ -1,4 +1,7 @@
-use crate::{SkSeed, address, wots::WotsParams, wots::WotsSig};
+use crate::{
+    SkSeed, address,
+    wots::{WOTS_KEYS, WotsParams, WotsSig},
+};
 use core::fmt::Debug;
 use hybrid_array::{Array, ArraySize};
 use typenum::Unsigned;
@@ -59,9 +62,14 @@ impl<P: XmssParams> TryFrom<&[u8]> for XmssSig<P> {
     }
 }
 
+/// XMSS subtrees up to this height generate their WOTS+ keys together (see
+/// [`XmssParams::xmss_subtree`]).
+const XMSS_BATCH_HEIGHT: u32 = WOTS_KEYS.ilog2();
+
 pub(crate) trait XmssParams: WotsParams + Sized {
     type HPrime: ArraySize + Debug + Eq;
 
+    /// Algorithm 9
     fn xmss_node(
         &self,
         sk_seed: &SkSeed<Self::N>,
@@ -71,10 +79,9 @@ pub(crate) trait XmssParams: WotsParams + Sized {
     ) -> Array<u8, Self::N> {
         debug_assert!(height <= Self::HPrime::U32);
         debug_assert!(node < (1 << (Self::HPrime::U32 - height)));
-        if height == 0 {
-            let mut adrs = adrs.clone();
-            adrs.key_pair_adrs.set(node);
-            self.wots_pk_gen(sk_seed, &adrs)
+        if height <= XMSS_BATCH_HEIGHT {
+            self.xmss_subtree(sk_seed, node, height, adrs, None, &mut [])
+                .0
         } else {
             let lnode = self.xmss_node(sk_seed, 2 * node, height - 1, adrs);
             let rnode = self.xmss_node(sk_seed, 2 * node + 1, height - 1, adrs);
@@ -85,6 +92,54 @@ pub(crate) trait XmssParams: WotsParams + Sized {
         }
     }
 
+    /// Computes the same node as [`Self::xmss_node`] for
+    /// `height <= XMSS_BATCH_HEIGHT`, generating the subtree's WOTS+ keys
+    /// together.
+    ///
+    /// With `sign = Some((idx, m))`, where leaf `idx` is in the subtree, this
+    /// also returns the WOTS+ signature of `m` under that leaf and writes the
+    /// leaf's authentication path within the subtree to `auth[..height]`.
+    fn xmss_subtree(
+        &self,
+        sk_seed: &SkSeed<Self::N>,
+        node: u32,
+        height: u32,
+        adrs: &address::WotsHash,
+        sign: Option<(u32, &Array<u8, Self::N>)>,
+        auth: &mut [Array<u8, Self::N>],
+    ) -> (Array<u8, Self::N>, Option<WotsSig<Self>>) {
+        debug_assert!(height <= XMSS_BATCH_HEIGHT);
+        let leaves = 1usize << height;
+        let first = node << height;
+        let mut path = sign.map(|(idx, _)| (idx - first) as usize);
+
+        let mut nodes: [Array<u8, Self::N>; WOTS_KEYS] = core::array::from_fn(|_| Array::default());
+        let sig = self.wots_pk_gen_many(
+            sk_seed,
+            adrs,
+            first,
+            &mut nodes[..leaves],
+            path.zip(sign).map(|(leaf, (_, m))| (leaf, m)),
+        );
+
+        let mut tree_adrs = adrs.tree_adrs();
+        for (level, h) in (1..=height).enumerate() {
+            if let Some(leaf) = &mut path {
+                auth[level].clone_from(&nodes[*leaf ^ 1]);
+                *leaf >>= 1;
+            }
+            tree_adrs.tree_height.set(h);
+            for (k, index) in ((node << (height - h))..).take(leaves >> h).enumerate() {
+                tree_adrs.tree_index.set(index);
+                nodes[k] = self.h(&tree_adrs, &nodes[2 * k], &nodes[2 * k + 1]);
+            }
+        }
+        let [root, ..] = nodes;
+        (root, sig)
+    }
+
+    /// Algorithm 10
+    #[cfg(test)]
     fn xmss_sign(
         &self,
         m: &Array<u8, Self::N>,
@@ -92,20 +147,48 @@ pub(crate) trait XmssParams: WotsParams + Sized {
         idx: u32,
         adrs: &address::WotsHash,
     ) -> XmssSig<Self> {
-        let mut adrs = adrs.clone();
-        adrs.key_pair_adrs.set(idx);
+        self.xmss_sign_with_root(m, sk_seed, idx, adrs).0
+    }
 
-        let sig = self.wots_sign(m, sk_seed, &adrs);
-
+    /// Algorithm 10, also returning the root of the tree.
+    ///
+    /// The signing leaf's WOTS+ key is generated together with its
+    /// neighbours', so the root, which Algorithm 12 would recompute from
+    /// the signature with Algorithm 11, costs only the hashes along the
+    /// authentication path.
+    fn xmss_sign_with_root(
+        &self,
+        m: &Array<u8, Self::N>,
+        sk_seed: &SkSeed<Self::N>,
+        idx: u32,
+        adrs: &address::WotsHash,
+    ) -> (XmssSig<Self>, Array<u8, Self::N>) {
+        let batch_height = XMSS_BATCH_HEIGHT.min(Self::HPrime::U32);
         let mut auth = Array::<Array<u8, Self::N>, Self::HPrime>::default();
-        let mut idx = idx;
-        for j in 0..Self::HPrime::U32 {
-            let node = self.xmss_node(sk_seed, idx ^ 1, j, &adrs);
-            idx >>= 1;
-            auth[j as usize] = node;
+        let (mut node, sig) = self.xmss_subtree(
+            sk_seed,
+            idx >> batch_height,
+            batch_height,
+            adrs,
+            Some((idx, m)),
+            &mut auth,
+        );
+        let sig = sig.expect("a signature was requested");
+
+        let mut tree_adrs = adrs.tree_adrs();
+        for j in batch_height..Self::HPrime::U32 {
+            let sibling = self.xmss_node(sk_seed, (idx >> j) ^ 1, j, adrs);
+            tree_adrs.tree_height.set(j + 1);
+            tree_adrs.tree_index.set(idx >> (j + 1));
+            node = if (idx >> j) & 1 == 0 {
+                self.h(&tree_adrs, &node, &sibling)
+            } else {
+                self.h(&tree_adrs, &sibling, &node)
+            };
+            auth[j as usize] = sibling;
         }
 
-        XmssSig { sig, auth }
+        (XmssSig { sig, auth }, node)
     }
 
     fn xmss_pk_from_sig(
@@ -222,6 +305,40 @@ mod tests {
     }
 
     test_parameter_sets!(test_sign_verify);
+
+    /// The root returned with a signature is the tree's root, and the
+    /// signature verifies against it, wherever the leaf sits in its group of
+    /// WOTS+ keys.
+    fn test_sign_with_root<Xmss: XmssParams>() {
+        let mut rng = rand::rng();
+
+        let sk_seed = SkSeed::new(&mut rng);
+        let pk_seed = PkSeed::new(&mut rng);
+        let xmss = Xmss::new_from_pk_seed(&pk_seed);
+
+        let mut msg = Array::<u8, _>::default();
+        rng.fill_bytes(msg.as_mut_slice());
+
+        let adrs = WotsHash::default();
+        let leaves = 1u32 << Xmss::HPrime::U32;
+        let pk = xmss.xmss_node(&sk_seed, 0, Xmss::HPrime::U32, &adrs);
+
+        for idx in [
+            0,
+            1,
+            6,
+            7,
+            leaves - 8,
+            leaves - 1,
+            rng.random_range(0..leaves),
+        ] {
+            let (sig, root) = xmss.xmss_sign_with_root(&msg, &sk_seed, idx, &adrs);
+            assert_eq!(root, pk);
+            assert_eq!(xmss.xmss_pk_from_sig(idx, &sig, &msg, &adrs), pk);
+        }
+    }
+
+    test_parameter_sets!(test_sign_with_root);
 
     fn test_sign_verify_fail<Xmss: XmssParams>() {
         // Generate random sk_seed, pk_seed, message, index, address

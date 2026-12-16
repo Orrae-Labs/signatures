@@ -123,11 +123,21 @@ impl<P: ForsParams> ForsSignature<P> {
     }
 }
 
+/// Nodes of one level that [`ForsParams::fors_tree_sign`] collects before
+/// hashing them: a multiple of the width of every parallel hash backend,
+/// as is each of the next [`FORS_STAGE_LEVELS`] levels above them.
+const FORS_STAGE: usize = 64;
+/// Levels hashed each time a stage is full, leaving `FORS_STAGE >> 3` nodes.
+const FORS_STAGE_LEVELS: u32 = 3;
+/// Stages: enough for the tallest FORS tree in FIPS 205 (`a = 14`).
+const FORS_STAGES: usize = 5;
+
 pub(crate) trait ForsParams: HypertreeParams {
     type K: ArraySize + Eq + Debug;
     type A: ArraySize + Eq + Debug;
     type MD: ArraySize; // ceil(K*A/8)
 
+    #[cfg(test)]
     fn fors_sk_gen(
         &self,
         sk_seed: &SkSeed<Self::N>,
@@ -139,6 +149,8 @@ pub(crate) trait ForsParams: HypertreeParams {
         self.prf_sk(sk_seed, &adrs)
     }
 
+    /// Algorithm 15
+    #[cfg(test)]
     fn fors_node(
         &self,
         sk_seed: &SkSeed<Self::N>,
@@ -163,6 +175,114 @@ pub(crate) trait ForsParams: HypertreeParams {
         }
     }
 
+    /// The part of Algorithm 16 for one tree: the secret value of leaf
+    /// `leaf` of tree `tree` and its authentication path.
+    ///
+    /// The authentication path's nodes are the roots of subtrees that
+    /// together cover every other leaf, so the tree is built once, bottom-up,
+    /// and they are copied out as it passes them. Leaves are generated
+    /// [`FORS_STAGE`] at a time. Stage `s` collects nodes of height
+    /// `3 * s`; when it holds [`FORS_STAGE`] of them, or the rest of its
+    /// level, the next [`FORS_STAGE_LEVELS`] levels above them are hashed
+    /// and what remains moves to stage `s + 1`. Each level's hashes are
+    /// computed together, and all but the top few levels of the tree fill
+    /// every lane of a parallel hash suite.
+    ///
+    /// `leaf` comes from the message digest, which the signature reveals.
+    fn fors_tree_sign(
+        &self,
+        sk_seed: &SkSeed<Self::N>,
+        adrs: &address::ForsTree,
+        tree: u32,
+        leaf: u32,
+    ) -> ForsMTSig<Self> {
+        const { assert!(Self::A::USIZE <= FORS_STAGES * FORS_STAGE_LEVELS as usize) };
+        let a = Self::A::U32;
+        let leaves = 1usize << a;
+        let leaf = leaf as usize;
+        debug_assert!(leaf < leaves);
+        let to_u32 = |x: usize| u32::try_from(x).expect("a FORS tree has fewer than 2^32 nodes");
+        let nodes =
+            || -> [Array<u8, Self::N>; FORS_STAGE] { core::array::from_fn(|_| Array::default()) };
+
+        let mut sig = ForsMTSig::<Self>::default();
+        let mut prf_adrs: [address::ForsPrf; FORS_STAGE] =
+            core::array::from_fn(|_| adrs.prf_adrs());
+        let mut node_adrs: [address::ForsTree; FORS_STAGE] = core::array::from_fn(|_| adrs.clone());
+        let mut sk = nodes();
+        let (mut left, mut right) = (nodes(), nodes());
+        let mut stages: [_; FORS_STAGES] = core::array::from_fn(|_| nodes());
+        // Nodes held by each stage, and the index in its level of the first.
+        let mut filled = [0usize; FORS_STAGES];
+        let mut start = [0usize; FORS_STAGES];
+
+        for first in (0..leaves).step_by(FORS_STAGE) {
+            let count = (leaves - first).min(FORS_STAGE);
+            for k in 0..count {
+                let index = (tree << a) + to_u32(first + k);
+                prf_adrs[k].tree_index.set(index);
+                node_adrs[k].tree_height.set(0);
+                node_adrs[k].tree_index.set(index);
+            }
+            self.prf_sk_many(sk_seed, &prf_adrs[..count], &mut sk[..count]);
+            if (first..first + count).contains(&leaf) {
+                sig.sk.clone_from(&sk[leaf - first]);
+            }
+            self.f_many(&node_adrs[..count], &sk[..count], &mut stages[0][..count]);
+            filled[0] = count;
+
+            for stage in 0..FORS_STAGES {
+                let mut height = to_u32(stage) * FORS_STAGE_LEVELS;
+                let mut count = filled[stage];
+                let mut index = start[stage];
+                if count != FORS_STAGE && index + count != leaves >> height {
+                    break;
+                }
+                start[stage] += count;
+                filled[stage] = 0;
+
+                let (below, above) = stages.split_at_mut(stage + 1);
+                let nodes = &mut below[stage];
+                for _ in 0..FORS_STAGE_LEVELS {
+                    if height == a {
+                        break;
+                    }
+                    // The sibling of the leaf's ancestor at this height.
+                    let sibling = (leaf >> height) ^ 1;
+                    if (index..index + count).contains(&sibling) {
+                        sig.auth[height as usize].clone_from(&nodes[sibling - index]);
+                    }
+                    height += 1;
+                    count /= 2;
+                    index /= 2;
+                    for (k, pair) in nodes[..2 * count].chunks_exact(2).enumerate() {
+                        left[k].clone_from(&pair[0]);
+                        right[k].clone_from(&pair[1]);
+                        node_adrs[k].tree_height.set(height);
+                        node_adrs[k]
+                            .tree_index
+                            .set((tree << (a - height)) + to_u32(index + k));
+                    }
+                    self.h_many(
+                        &node_adrs[..count],
+                        &left[..count],
+                        &right[..count],
+                        &mut nodes[..count],
+                    );
+                }
+                if height == a {
+                    // `nodes[0]` is the root.
+                    break;
+                }
+                let next = &mut above[0];
+                next[filled[stage + 1]..][..count].clone_from_slice(&nodes[..count]);
+                filled[stage + 1] += count;
+            }
+        }
+        sig
+    }
+
+    /// Algorithm 16
     fn fors_sign(
         &self,
         md: &Array<u8, Self::MD>,
@@ -172,16 +292,8 @@ pub(crate) trait ForsParams: HypertreeParams {
         let mut sig = ForsSignature::<Self>::default();
         let indices = base_2b::<Self::K, Self::A>(md);
         for i in 0..Self::K::U32 {
-            sig.0[i as usize].sk = self.fors_sk_gen(
-                sk_seed,
-                adrs,
-                (i << Self::A::U32) + u32::from(indices[i as usize]),
-            );
-            for j in 0..Self::A::U32 {
-                let s = (indices[i as usize] >> j) ^ 1;
-                sig.0[i as usize].auth[j as usize] =
-                    self.fors_node(sk_seed, (i << (Self::A::U32 - j)) + u32::from(s), j, adrs);
-            }
+            sig.0[i as usize] =
+                self.fors_tree_sign(sk_seed, adrs, i, u32::from(indices[i as usize]));
         }
         sig
     }
@@ -192,25 +304,39 @@ pub(crate) trait ForsParams: HypertreeParams {
         md: &Array<u8, Self::MD>,
         adrs: &address::ForsTree,
     ) -> Array<u8, Self::N> {
-        let mut adrs = adrs.clone();
         let indices = base_2b::<Self::K, Self::A>(md);
+
+        // Hash the K trees together, one level at a time.
+        let mut tree_adrs = Array::<address::ForsTree, Self::K>::from_fn(|i| {
+            let mut tree_adrs = adrs.clone();
+            tree_adrs.tree_height.set(0);
+            tree_adrs.tree_index.set(
+                (u32::try_from(i).expect("i is less than 2^32") << Self::A::U32)
+                    + u32::from(indices[i]),
+            );
+            tree_adrs
+        });
+        let sk = Array::<Array<u8, Self::N>, Self::K>::from_fn(|i| sig.0[i].sk.clone());
         let mut roots = Array::<Array<u8, Self::N>, Self::K>::default();
-        for i in 0..Self::K::U32 {
-            let sk = &sig.0[i as usize].sk;
-            adrs.tree_height.set(0);
-            adrs.tree_index
-                .set((i << Self::A::U32) + u32::from(indices[i as usize]));
-            let mut node = self.f(&adrs, sk);
-            for j in 0..Self::A::U32 {
-                adrs.tree_height.set(j + 1);
-                adrs.tree_index.set(adrs.tree_index.get() >> 1);
-                if (indices[i as usize] >> j) & 1 == 0 {
-                    node = self.h(&adrs, &node, &sig.0[i as usize].auth[j as usize]);
+        self.f_many(&tree_adrs, &sk, &mut roots);
+
+        let mut left = Array::<Array<u8, Self::N>, Self::K>::default();
+        let mut right = Array::<Array<u8, Self::N>, Self::K>::default();
+        for j in 0..Self::A::U32 {
+            for i in 0..Self::K::USIZE {
+                tree_adrs[i].tree_height.set(j + 1);
+                let parent = tree_adrs[i].tree_index.get() >> 1;
+                tree_adrs[i].tree_index.set(parent);
+                let auth = &sig.0[i].auth[j as usize];
+                if (indices[i] >> j) & 1 == 0 {
+                    left[i].clone_from(&roots[i]);
+                    right[i].clone_from(auth);
                 } else {
-                    node = self.h(&adrs, &sig.0[i as usize].auth[j as usize], &node);
+                    left[i].clone_from(auth);
+                    right[i].clone_from(&roots[i]);
                 }
             }
-            roots[i as usize] = node;
+            self.h_many(&tree_adrs, &left, &right, &mut roots);
         }
         self.t(&adrs.fors_roots(), &roots)
     }

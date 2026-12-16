@@ -76,8 +76,8 @@ pub(crate) trait HypertreeParams: XmssParams + Sized {
         // Pre-allocate the array - Option should have no overhead after optimization
         let mut sig = Array::<_, Self::D>::default();
 
-        sig[0] = Some(self.xmss_sign(m, sk_seed, idx_leaf, &adrs));
-        let mut root = self.xmss_pk_from_sig(idx_leaf, sig[0].as_ref().unwrap(), m, &adrs);
+        let (xmss_sig, mut root) = self.xmss_sign_with_root(m, sk_seed, idx_leaf, &adrs);
+        sig[0] = Some(xmss_sig);
 
         for j in 1..Self::D::U32 {
             // H' least significant bits of idx_leaf. H' is always less than 32 in FIPS-205 parameter sets
@@ -89,15 +89,9 @@ pub(crate) trait HypertreeParams: XmssParams + Sized {
             adrs.layer_adrs.set(j);
             adrs.tree_adrs_low.set(idx_tree);
 
-            sig[j as usize] = Some(self.xmss_sign(&root, sk_seed, idx_leaf, &adrs));
-            if j != Self::D::U32 - 1 {
-                root = self.xmss_pk_from_sig(
-                    idx_leaf,
-                    sig[j as usize].as_ref().unwrap(),
-                    &root,
-                    &adrs,
-                );
-            }
+            let (xmss_sig, next_root) = self.xmss_sign_with_root(&root, sk_seed, idx_leaf, &adrs);
+            sig[j as usize] = Some(xmss_sig);
+            root = next_root;
         }
         // TODO: Validate that these clones get optimized away
         HypertreeSig(sig.iter().cloned().map(Option::unwrap).collect())

@@ -762,6 +762,7 @@ source = "git+https://github.com/Orrae-Labs/sponges?branch=keccak-par-lanes#f898
 dependencies = [
  "cfg-if",
  "cpufeatures",
+ "hybrid-array",
 ]
 
 [[package]]
@@ -1338,6 +1339,7 @@ dependencies = [
  "hex-literal",
  "hmac",
  "hybrid-array",
+ "keccak 0.3.0-pre",
  "paste",
  "pkcs8",
  "proptest",
