@@ -36,11 +36,6 @@ const MAX_N: usize = 32;
 const RATE_WORDS: usize = 136 / 8;
 
 impl<N: ArraySize, M> Shake<N, M> {
-    /// `PK.seed`, as given to `new_from_pk_seed`.
-    fn pk_seed(&self) -> &[u8] {
-        &self.pk_seed[..N::USIZE]
-    }
-
     /// Computes SHAKE256 of `PK.seed || part(i, 0) || .. || part(i, parts - 1)`
     /// into `out[i]` for every `i`, on the widest parallel Keccak backend
     /// available.
@@ -58,7 +53,7 @@ impl<N: ArraySize, M> Shake<N, M> {
         part: impl Fn(usize, usize) -> &'a [u8],
     ) {
         struct Closure<'a, N: ArraySize, F> {
-            pk_seed: &'a [u8],
+            pk_seed: &'a [u8; MAX_N],
             out: &'a mut [Array<u8, N>],
             parts: usize,
             part: F,
@@ -71,7 +66,8 @@ impl<N: ArraySize, M> Shake<N, M> {
             #[inline(always)]
             fn call_once<B: Backend>(self) {
                 let width = B::ParSize1600::USIZE;
-                let mut sponge = Sponge::<B>::new();
+                let mut lanes = [B::ParLane1600::splat(0); PLEN];
+                let mut sponge = Sponge::<B>::new(&mut lanes);
 
                 for (group, outs) in self.out.chunks_mut(width).enumerate() {
                     // States past the last message repeat it; their output is
@@ -80,7 +76,7 @@ impl<N: ArraySize, M> Shake<N, M> {
                     let message = |state: usize| group * width + state.min(last);
 
                     sponge.reset();
-                    for word in words(self.pk_seed) {
+                    for word in words(&self.pk_seed[..N::USIZE]) {
                         sponge.absorb(B::ParLane1600::splat(u64::from_le_bytes(*word)));
                     }
                     for part in 0..self.parts {
@@ -97,15 +93,15 @@ impl<N: ArraySize, M> Shake<N, M> {
                     }
                     sponge.finish();
 
-                    store_lanes::<B, N>(&sponge.lanes, outs, |_| true);
+                    store_lanes::<B, N>(&sponge.lanes[..], outs, |_| true);
                 }
 
                 // The states may derive from the secret seed: overwrite them,
                 // as dropping a `Shake256` does, and keep the writes.
                 #[cfg(feature = "zeroize")]
                 {
-                    sponge.reset();
-                    core::hint::black_box(&mut sponge.lanes);
+                    sponge.wipe();
+                    core::hint::black_box(&mut *sponge.lanes);
                 }
             }
         }
@@ -113,7 +109,7 @@ impl<N: ArraySize, M> Shake<N, M> {
         // An output is read from the first `n / 8` lanes of one block.
         const { assert!(N::USIZE % 8 == 0 && N::USIZE / 8 <= RATE_WORDS) };
         Keccak::new().with_backend(Closure {
-            pk_seed: self.pk_seed(),
+            pk_seed: &self.pk_seed,
             out,
             parts,
             part,
@@ -134,7 +130,7 @@ impl<N: ArraySize, M> Shake<N, M> {
         const { assert!(N::USIZE % 8 == 0 && N::USIZE / 8 <= RATE_WORDS) };
         debug_assert_eq!(adrs.len(), x.len());
         Keccak::new().with_backend(Chains {
-            pk_seed: self.pk_seed(),
+            pk_seed: &self.pk_seed,
             adrs,
             x,
             start,
@@ -149,7 +145,7 @@ const ADRS_WORDS: usize = size_of::<address::WotsHash>() / 8;
 
 /// The arguments of [`Shake::chain_lanes`].
 struct Chains<'a, N: ArraySize> {
-    pk_seed: &'a [u8],
+    pk_seed: &'a [u8; MAX_N],
     adrs: &'a mut [address::WotsHash],
     x: &'a mut [Array<u8, N>],
     start: u32,
@@ -166,7 +162,8 @@ impl<N: ArraySize> BackendClosure for Chains<'_, N> {
         let width = B::ParSize1600::USIZE;
         let n_words = N::USIZE / 8;
         let end = self.start + self.steps;
-        let mut sponge = Sponge::<B>::new();
+        let mut lanes = [B::ParLane1600::splat(0); PLEN];
+        let mut sponge = Sponge::<B>::new(&mut lanes);
         let mut values = [B::ParLane1600::splat(0); MAX_N / 8];
 
         let groups = self.adrs.chunks_mut(width).zip(self.x.chunks_mut(width));
@@ -198,10 +195,13 @@ impl<N: ArraySize> BackendClosure for Chains<'_, N> {
                 }
 
                 sponge.reset();
-                for word in words(self.pk_seed) {
+                for word in words(&self.pk_seed[..N::USIZE]) {
                     sponge.absorb(B::ParLane1600::splat(u64::from_le_bytes(*word)));
                 }
-                for lane in adrs_lanes.iter().chain(&values[..n_words]) {
+                for lane in adrs_lanes {
+                    sponge.absorb(lane);
+                }
+                for lane in &values[..n_words] {
                     sponge.absorb(*lane);
                 }
                 sponge.finish();
@@ -221,9 +221,9 @@ impl<N: ArraySize> BackendClosure for Chains<'_, N> {
         // a `Shake256` does, and keep the writes.
         #[cfg(feature = "zeroize")]
         {
-            sponge.reset();
+            sponge.wipe();
             values.fill(B::ParLane1600::splat(0));
-            core::hint::black_box((&mut sponge.lanes, &mut values));
+            core::hint::black_box((&mut *sponge.lanes, &mut values));
         }
     }
 }
@@ -283,22 +283,31 @@ fn words(bytes: &[u8]) -> &[[u8; 8]] {
 
 /// SHAKE256 sponge states absorbing in parallel, held as lanes.
 ///
+/// The lanes are borrowed, not owned: the permutation is called through a
+/// function pointer with their address, and kept apart from them the
+/// bookkeeping below stays in registers across that call.
+///
 /// The methods are always inlined so that the lane operations are compiled
 /// with the backend's target features.
-struct Sponge<B: Backend> {
-    lanes: ParLanes1600<B>,
+struct Sponge<'a, B: Backend> {
+    lanes: &'a mut ParLanes1600<B>,
     /// Index of the next lane of the block to absorb into.
     pos: usize,
+    /// Whether the message's first block is being absorbed. The states are
+    /// then all zero by definition, so an absorbed lane is stored as it is,
+    /// and `lanes` holds leftover values past `pos` until `finish`.
+    first: bool,
     par_f1600: ParLanesFn1600<B>,
 }
 
-impl<B: Backend> Sponge<B> {
+impl<'a, B: Backend> Sponge<'a, B> {
     #[allow(clippy::inline_always)]
     #[inline(always)]
-    fn new() -> Self {
+    fn new(lanes: &'a mut ParLanes1600<B>) -> Self {
         Self {
-            lanes: [B::ParLane1600::splat(0); PLEN],
+            lanes,
             pos: 0,
+            first: true,
             par_f1600: B::get_par_lanes_f1600(),
         }
     }
@@ -307,18 +316,35 @@ impl<B: Backend> Sponge<B> {
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn reset(&mut self) {
-        self.lanes = [B::ParLane1600::splat(0); PLEN];
         self.pos = 0;
+        self.first = true;
+    }
+
+    /// Overwrites every state with zero.
+    #[cfg(feature = "zeroize")]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn wipe(&mut self) {
+        *self.lanes = [B::ParLane1600::splat(0); PLEN];
+        self.reset();
     }
 
     /// Absorbs one word of every message, permuting when the block is full.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn absorb(&mut self, lane: B::ParLane1600) {
-        self.xor(self.pos, lane);
+        if self.first {
+            self.lanes[self.pos] = lane;
+        } else {
+            self.xor(self.pos, lane);
+        }
         self.pos += 1;
         if self.pos == RATE_WORDS {
-            (self.par_f1600)(&mut self.lanes);
+            if self.first {
+                self.zero_from(RATE_WORDS);
+                self.first = false;
+            }
+            (self.par_f1600)(self.lanes);
             self.pos = 0;
         }
     }
@@ -330,9 +356,21 @@ impl<B: Backend> Sponge<B> {
     fn finish(&mut self) {
         // SHAKE's domain separator after the message, and the final padding
         // bit in the last byte of the block.
+        if self.first {
+            self.zero_from(self.pos);
+        }
         self.xor(self.pos, B::ParLane1600::splat(0x1F));
         self.xor(RATE_WORDS - 1, B::ParLane1600::splat(1 << 63));
-        (self.par_f1600)(&mut self.lanes);
+        (self.par_f1600)(self.lanes);
+    }
+
+    /// Zeroes the lanes from `from` on.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn zero_from(&mut self, from: usize) {
+        for lane in &mut self.lanes[from..] {
+            *lane = B::ParLane1600::splat(0);
+        }
     }
 
     #[allow(clippy::inline_always)]
