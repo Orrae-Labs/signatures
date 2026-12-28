@@ -1,6 +1,6 @@
-use core::fmt::Debug;
+use core::{fmt::Debug, ops::Range};
 
-use crate::address::{Address, WotsHash, WotsPrf};
+use crate::address::{Address, WotsHash};
 use crate::fors::ForsParams;
 use crate::hashes::{HInput, HashSuite};
 use crate::hypertree::HypertreeParams;
@@ -49,37 +49,6 @@ fn squeeze<N: ArraySize>(state: &State1600, out: &mut Array<u8, N>) {
     }
 }
 
-/// Computes the secret values of a WOTS+ key, as many at a time as the backend supports.
-struct PrfChains<'a, N: ArraySize> {
-    pk_seed: &'a [u8],
-    sk_seed: &'a [u8],
-    adrs: &'a WotsPrf,
-    out: &'a mut [Array<u8, N>],
-}
-
-impl<N: ArraySize> BackendClosure for PrfChains<'_, N> {
-    #[inline(always)]
-    #[allow(clippy::inline_always)]
-    fn call_once<B: Backend>(self) {
-        let par_f1600 = B::get_par_f1600();
-        let mut states = ParState1600::<B>::default();
-        let mut adrs = self.adrs.clone();
-        let mut chain = 0u32;
-
-        for group in self.out.chunks_mut(B::ParSize1600::USIZE) {
-            for state in states.iter_mut().take(group.len()) {
-                adrs.chain_adrs.set(chain);
-                chain += 1;
-                *state = absorb(self.pk_seed, adrs.as_ref(), self.sk_seed, &[]);
-            }
-            par_f1600(&mut states);
-            for (state, out) in states.iter().zip(group.iter_mut()) {
-                squeeze(state, out);
-            }
-        }
-    }
-}
-
 /// Independent single-block hashes, as many at a time as the backend supports.
 /// Each input is absorbed before its output slot is overwritten.
 struct Many<'a, N: ArraySize, F> {
@@ -108,27 +77,91 @@ impl<N: ArraySize, F: FnMut(usize, &Array<u8, N>) -> State1600> BackendClosure f
     }
 }
 
+/// Hashes of messages that have the same length and can take several blocks, as many at a time as the
+/// backend supports.
+struct Compress<'a, N: ArraySize, L: ArraySize, A, F> {
+    pk_seed: &'a [u8],
+    adrs: &'a A,
+    at: F,
+    messages: &'a [Array<Array<u8, N>, L>],
+    out: &'a mut [Array<u8, N>],
+}
+
+impl<N, L, A, F> BackendClosure for Compress<'_, N, L, A, F>
+where
+    N: ArraySize,
+    L: ArraySize,
+    A: Address + Clone,
+    F: Fn(&mut A, usize),
+{
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn call_once<B: Backend>(self) {
+        let par_f1600 = B::get_par_f1600();
+        let width = B::ParSize1600::USIZE;
+
+        let groups = self.messages.chunks(width).zip(self.out.chunks_mut(width));
+        for (group, (messages, out)) in groups.enumerate() {
+            let mut states = ParState1600::<B>::default();
+            let addresses: Array<A, B::ParSize1600> = Array::from_fn(|i| {
+                let mut adrs = self.adrs.clone();
+                (self.at)(&mut adrs, group * width + i.min(messages.len() - 1));
+                adrs
+            });
+            let mut inputs: Array<_, B::ParSize1600> = Array::from_fn(|i| {
+                let message = messages.get(i).map_or(&[][..], Array::as_flattened);
+                [self.pk_seed, addresses[i].as_ref(), message]
+                    .into_iter()
+                    .flat_map(|part| part.as_chunks::<8>().0)
+                    .map(|word| u64::from_le_bytes(*word))
+                    .chain([0x1f])
+            });
+
+            let words = (self.pk_seed.len() + size_of::<A>() + N::USIZE * L::USIZE) / 8 + 1;
+            let blocks = words.div_ceil(RATE / 8);
+            for block in 1..=blocks {
+                for (state, input) in states.iter_mut().zip(&mut inputs) {
+                    for (word, input) in state[..RATE / 8].iter_mut().zip(input) {
+                        *word ^= input;
+                    }
+                    if block == blocks {
+                        state[RATE / 8 - 1] ^= 1 << 63;
+                    }
+                }
+                par_f1600(&mut states);
+            }
+
+            for (state, out) in states.iter().zip(out) {
+                squeeze(state, out);
+            }
+        }
+    }
+}
+
 /// A WOTS+ chain being advanced in one of the parallel Keccak states.
 struct Lane {
     chain: usize,
     adrs: WotsHash,
-    hash: u32,
-    left: u32,
+    positions: Range<u32>,
 }
 
 /// Advances WOTS+ chains, as many at a time as the backend supports.
 ///
 /// Each parallel state advances one chain by one step per permutation. A state whose chain is
 /// finished picks up the next pending chain, so chains of different lengths keep the states full.
-struct Chains<'a, N: ArraySize> {
+struct Chains<'a, N: ArraySize, A, R> {
     pk_seed: &'a [u8],
     adrs: &'a WotsHash,
+    at: A,
+    range: R,
     vals: &'a mut [Array<u8, N>],
-    start: &'a [u32],
-    steps: &'a [u32],
 }
 
-impl<N: ArraySize> BackendClosure for Chains<'_, N> {
+impl<N: ArraySize, A, R> BackendClosure for Chains<'_, N, A, R>
+where
+    A: Fn(&mut WotsHash, usize),
+    R: Fn(usize) -> Range<u32>,
+{
     #[inline(always)]
     #[allow(clippy::inline_always)]
     fn call_once<B: Backend>(self) {
@@ -141,24 +174,22 @@ impl<N: ArraySize> BackendClosure for Chains<'_, N> {
             let mut busy = false;
             for (lane, state) in lanes.iter_mut().zip(states.iter_mut()) {
                 if lane.is_none() {
-                    while next < self.vals.len() && self.steps[next] == 0 {
+                    while next < self.vals.len() && (self.range)(next).is_empty() {
                         next += 1;
                     }
                     if next < self.vals.len() {
                         let mut adrs = self.adrs.clone();
-                        adrs.chain_adrs
-                            .set(next.try_into().expect("chain index is less than 2^32"));
+                        (self.at)(&mut adrs, next);
                         *lane = Some(Lane {
                             chain: next,
                             adrs,
-                            hash: self.start[next],
-                            left: self.steps[next],
+                            positions: (self.range)(next),
                         });
                         next += 1;
                     }
                 }
                 if let Some(lane) = lane {
-                    lane.adrs.hash_adrs.set(lane.hash);
+                    lane.adrs.hash_adrs.set(lane.positions.start);
                     *state = absorb(
                         self.pk_seed,
                         lane.adrs.as_ref(),
@@ -177,9 +208,8 @@ impl<N: ArraySize> BackendClosure for Chains<'_, N> {
             for (slot, state) in lanes.iter_mut().zip(states.iter()) {
                 if let Some(lane) = slot {
                     squeeze(state, &mut self.vals[lane.chain]);
-                    lane.hash += 1;
-                    lane.left -= 1;
-                    if lane.left == 0 {
+                    lane.positions.start += 1;
+                    if lane.positions.is_empty() {
                         *slot = None;
                     }
                 }
@@ -313,7 +343,7 @@ where
         output
     }
 
-    fn batch_fors_subtrees(&self) -> bool {
+    fn hashes_in_parallel(&self) -> bool {
         // Ask the selected backend so this also works with runtime dispatch.
         struct IsParallel<'a>(&'a mut bool);
 
@@ -382,16 +412,18 @@ where
         });
     }
 
-    fn prf_sk_chains(
+    fn t_many<A: Address + Clone, L: ArraySize>(
         &self,
-        sk_seed: &SkSeed<Self::N>,
-        adrs: &WotsPrf,
+        adrs: &A,
+        at: impl Fn(&mut A, usize),
+        m: &[Array<Array<u8, Self::N>, L>],
         out: &mut [Array<u8, Self::N>],
     ) {
-        self.keccak.with_backend(PrfChains {
+        self.keccak.with_backend(Compress {
             pk_seed: &self.pk_seed[..N::USIZE],
-            sk_seed: sk_seed.as_ref(),
             adrs,
+            at,
+            messages: m,
             out,
         });
     }
@@ -399,16 +431,16 @@ where
     fn f_chains(
         &self,
         adrs: &WotsHash,
+        at: impl Fn(&mut WotsHash, usize),
+        range: impl Fn(usize) -> Range<u32>,
         vals: &mut [Array<u8, Self::N>],
-        start: &[u32],
-        steps: &[u32],
     ) {
         self.keccak.with_backend(Chains {
             pk_seed: &self.pk_seed[..N::USIZE],
             adrs,
+            at,
+            range,
             vals,
-            start,
-            steps,
         });
     }
 }
