@@ -84,6 +84,8 @@ unused_lifetimes = "warn"
 unused_qualifications = "warn"
 
 [patch.crates-io]
+# Use the lane API until a release of `keccak` contains it.
+keccak = { git = "https://github.com/Orrae-Labs/sponges", rev = "d3fcee2e133c5e279e6c58ac91ee6f75ed93557c" }
 # Use the shared primitives until a release containing them is available.
 module-lattice = { git = "https://github.com/RustCrypto/KEMs", rev = "59982ef2cedd0360e577bd4454e1d581e2c83bef" }
 
