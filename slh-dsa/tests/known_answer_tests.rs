@@ -185,6 +185,11 @@ fn test_kat_sha2_128f() {
 }
 
 #[test]
+fn test_kat_sha2_128s() {
+    test_kat::<Sha2_128s>("5e501f7c91fa189dff618dda9cca0511140fb85e133bab986c9ef89ed220389e");
+}
+
+#[test]
 fn test_kat_sha2_192s() {
     test_kat::<Sha2_192s>("0d17bdb1d3e7d7f06e88d79f3b65fbeae70694914ec088a3d1c081e65c35a928");
 }

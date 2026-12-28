@@ -5,7 +5,7 @@
 mod sha2;
 mod shake;
 
-use core::fmt::Debug;
+use core::{fmt::Debug, ops::Range};
 
 use hybrid_array::{Array, ArraySize};
 
@@ -14,7 +14,7 @@ pub use shake::*;
 
 use crate::{
     PkSeed, SkPrf, SkSeed,
-    address::{Address, WotsHash, WotsPrf},
+    address::{Address, WotsHash},
 };
 
 /// Children of a node in a batch of `H` calls. When climbing an authentication
@@ -83,25 +83,9 @@ pub(crate) trait HashSuite: Sized + Clone + Debug {
     /// Used for the WOTS+ chain function
     fn f(&self, adrs: &impl Address, m: &Array<u8, Self::N>) -> Array<u8, Self::N>;
 
-    /// Computes the secret values of a WOTS+ key: `out[i]` is `prf_sk` under `adrs` with its
-    /// chain address set to `i`.
-    /// May be reimplemented to compute several values in parallel.
-    fn prf_sk_chains(
-        &self,
-        sk_seed: &SkSeed<Self::N>,
-        adrs: &WotsPrf,
-        out: &mut [Array<u8, Self::N>],
-    ) {
-        let mut adrs = adrs.clone();
-        for (i, out) in out.iter_mut().enumerate() {
-            adrs.chain_adrs
-                .set(i.try_into().expect("i is less than 2^32"));
-            *out = self.prf_sk(sk_seed, &adrs);
-        }
-    }
-
-    /// Whether to buffer small FORS subtrees for parallel hashing during signing.
-    fn batch_fors_subtrees(&self) -> bool {
+    /// Whether the `*_many` functions hash several inputs at once. If not, callers avoid the memory
+    /// that batches need.
+    fn hashes_in_parallel(&self) -> bool {
         false
     }
 
@@ -152,22 +136,40 @@ pub(crate) trait HashSuite: Sized + Clone + Debug {
         }
     }
 
-    /// The WOTS+ chaining function (FIPS-205 Algorithm 4) applied to many chains: `vals[i]` is
-    /// replaced by the result of applying `f` to it `steps[i]` times, starting at hash address
-    /// `start[i]`, under `adrs` with its chain address set to `i`.
+    /// `t` for many independent messages: `out[i]` is the hash of `m[i]` under `adrs` after
+    /// `at(&mut adrs, i)`.
+    /// May be reimplemented to compute several values in parallel.
+    fn t_many<A: Address + Clone, L: ArraySize>(
+        &self,
+        adrs: &A,
+        at: impl Fn(&mut A, usize),
+        m: &[Array<Array<u8, Self::N>, L>],
+        out: &mut [Array<u8, Self::N>],
+    ) {
+        let mut adrs = adrs.clone();
+        for (i, (m, out)) in m.iter().zip(out).enumerate() {
+            at(&mut adrs, i);
+            *out = self.t(&adrs, m);
+        }
+    }
+
+    /// The WOTS+ chaining function (FIPS-205 Algorithm 5) applied to many chains: `vals[i]`, the
+    /// value of chain `i` at position `range(i).start`, is replaced by its value at `range(i).end`,
+    /// under `adrs` after `at(&mut adrs, i)`.
     /// May be reimplemented to advance several chains in parallel.
+    ///
+    /// The time this takes depends on the ranges, which must not be secret.
     fn f_chains(
         &self,
         adrs: &WotsHash,
+        at: impl Fn(&mut WotsHash, usize),
+        range: impl Fn(usize) -> Range<u32>,
         vals: &mut [Array<u8, Self::N>],
-        start: &[u32],
-        steps: &[u32],
     ) {
         let mut adrs = adrs.clone();
         for (i, val) in vals.iter_mut().enumerate() {
-            adrs.chain_adrs
-                .set(i.try_into().expect("i is less than 2^32"));
-            for j in start[i]..start[i] + steps[i] {
+            at(&mut adrs, i);
+            for j in range(i) {
                 adrs.hash_adrs.set(j);
                 *val = self.f(&adrs, val);
             }
@@ -178,7 +180,120 @@ pub(crate) trait HashSuite: Sized + Clone + Debug {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{address::ForsTree, util::macros::test_parameter_sets};
     use hex_literal::hex;
+    use rand::RngExt;
+    use typenum::U;
+
+    fn index(i: usize) -> u32 {
+        i.try_into().expect("test indices are small")
+    }
+
+    /// More than two groups of the widest backend, with a partial one at the end.
+    const MANY: usize = 2 * 8 + 3;
+
+    /// Every function on many inputs equals the function on one input, for every number of inputs.
+    fn test_many<H: HashSuite>() {
+        let mut rng = rand::rng();
+        let mut random = || Array::<u8, H::N>::from_fn(|_| rng.random());
+        let hashes = H::new_from_pk_seed(&PkSeed(random()));
+        let sk_seed = SkSeed(random());
+        let inputs: [Array<u8, H::N>; MANY + 1] = core::array::from_fn(|_| random());
+        let messages: [Array<Array<u8, H::N>, U<35>>; MANY] =
+            core::array::from_fn(|_| Array::from_fn(|_| random()));
+
+        let adrs = ForsTree::new(0x0123_4567_89ab_cdef, 5);
+        let at = |adrs: &mut ForsTree, i: usize| adrs.tree_index.set(0x100 + index(i));
+        let adrs_at = |i| {
+            let mut adrs = adrs.clone();
+            at(&mut adrs, i);
+            adrs
+        };
+
+        for count in 0..=MANY {
+            let mut out = inputs.clone();
+            hashes.prf_sk_many(&sk_seed, &adrs, at, &mut out[..count]);
+            for (i, out) in out[..count].iter().enumerate() {
+                assert_eq!(*out, hashes.prf_sk(&sk_seed, &adrs_at(i)));
+            }
+            assert_eq!(out[count..], inputs[count..]);
+
+            let mut out = inputs.clone();
+            hashes.f_many(&adrs, at, &mut out[..count]);
+            for i in 0..count {
+                assert_eq!(out[i], hashes.f(&adrs_at(i), &inputs[i]));
+            }
+            assert_eq!(out[count..], inputs[count..]);
+
+            let mut out = inputs.clone();
+            let children = |adrs: &mut ForsTree, i| {
+                at(adrs, i);
+                match i % 3 {
+                    0 => HInput::Pair(&inputs[i + 1], &inputs[0]),
+                    1 => HInput::LeftSibling(&inputs[i + 1]),
+                    _ => HInput::RightSibling(&inputs[i + 1]),
+                }
+            };
+            hashes.h_many(&adrs, children, &mut out[..count]);
+            for i in 0..count {
+                let (left, right) = match i % 3 {
+                    0 => (&inputs[i + 1], &inputs[0]),
+                    1 => (&inputs[i + 1], &inputs[i]),
+                    _ => (&inputs[i], &inputs[i + 1]),
+                };
+                assert_eq!(out[i], hashes.h(&adrs_at(i), left, right));
+            }
+            assert_eq!(out[count..], inputs[count..]);
+
+            let mut out = inputs.clone();
+            let at_message = |adrs: &mut ForsTree, i| {
+                assert!(i < count, "there is no message {i}");
+                at(adrs, i);
+            };
+            hashes.t_many(&adrs, at_message, &messages[..count], &mut out[..count]);
+            for i in 0..count {
+                assert_eq!(out[i], hashes.t(&adrs_at(i), &messages[i]));
+            }
+            assert_eq!(out[count..], inputs[count..]);
+        }
+    }
+
+    test_parameter_sets!(test_many);
+
+    /// Chains of every length from every start, more of them than states, equal repeated `f`.
+    fn test_f_chains<H: HashSuite>() {
+        let mut rng = rand::rng();
+        let mut random = || Array::<u8, H::N>::from_fn(|_| rng.random());
+        let hashes = H::new_from_pk_seed(&PkSeed(random()));
+        let ranges: [Range<u32>; 136] = {
+            let mut all = (0..16).flat_map(|start| (start..16).map(move |end| start..end));
+            core::array::from_fn(|_| all.next().expect("136 ranges"))
+        };
+        let inputs: [Array<u8, H::N>; 136] = core::array::from_fn(|_| random());
+        let adrs = WotsHash::default();
+        let at = |adrs: &mut WotsHash, i: usize| {
+            adrs.key_pair_adrs.set(index(i) / 35);
+            adrs.chain_adrs.set(index(i) % 35);
+        };
+
+        for count in [0, 1, 7, 8, 9, 136] {
+            let mut out = inputs.clone();
+            hashes.f_chains(&adrs, at, |i| ranges[i].clone(), &mut out[..count]);
+            for i in 0..count {
+                let mut adrs = adrs.clone();
+                at(&mut adrs, i);
+                let expected = ranges[i].clone().fold(inputs[i].clone(), |val, j| {
+                    adrs.hash_adrs.set(j);
+                    hashes.f(&adrs, &val)
+                });
+                assert_eq!(out[i], expected, "chain {i} of {count}");
+            }
+            assert_eq!(out[count..], inputs[count..]);
+        }
+    }
+
+    test_parameter_sets!(test_f_chains);
+
     fn prf_msg<H: HashSuite>(expected: &[u8]) {
         let sk_prf = SkPrf(Array::<u8, H::N>::from_fn(|_| 0));
         let opt_rand = Array::<u8, H::N>::from_fn(|_| 1);

@@ -1,5 +1,5 @@
 use crate::{SkSeed, address, hashes::HashSuite, util::base_2b};
-use core::fmt::Debug;
+use core::{fmt::Debug, ops::Range};
 use hybrid_array::{Array, ArraySize};
 use typenum::{Unsigned, generic_const_mappings::U};
 
@@ -9,6 +9,17 @@ use typenum::{Unsigned, generic_const_mappings::U};
 const LOG_W: usize = 4;
 const W: u32 = 16;
 const CK_LEN: usize = 3; // Length of a checksum in chunks
+
+/// Keys generated together. Eight fill the widest parallel backend when the keys are compressed.
+pub(crate) const KEYS: usize = 8;
+
+/// One value per chain of a key.
+type Chains<P> = Array<Array<u8, <P as HashSuite>::N>, <P as WotsParams>::WotsSigLen>;
+
+fn index(i: usize) -> u32 {
+    i.try_into()
+        .expect("key and chain indices are less than 2^32")
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct WotsSig<P: WotsParams>(Array<Array<u8, P::N>, P::WotsSigLen>);
@@ -60,69 +71,170 @@ pub(crate) trait WotsParams: HashSuite {
     type WotsMsgLen: ArraySize; // Number of chunks in a WOTS message. Must equal 2 * Self::N
     type WotsSigLen: ArraySize + Debug + Eq; // Number of chunks in a WOTS signature. Must equal WotsSigLen + CK_LEN;
 
-    /// Algorithm 5
-    fn wots_pk_gen(
-        &self,
-        sk_seed: &SkSeed<Self::N>,
-        adrs: &address::WotsHash,
-    ) -> Array<u8, Self::N> {
-        let mut tmp = Array::<Array<u8, Self::N>, Self::WotsSigLen>::default();
-        self.prf_sk_chains(sk_seed, &adrs.prf_adrs(), &mut tmp);
-
-        let start = Array::<u32, Self::WotsSigLen>::default();
-        let steps = Array::<u32, Self::WotsSigLen>::from_fn(|_| W - 1);
-        self.f_chains(adrs, &mut tmp, &start, &steps);
-
-        self.t(&adrs.pk_adrs(), &tmp)
-    }
-
-    // Algorithm 6
-    fn wots_sign(
-        &self,
-        m: &Array<u8, Self::N>,
-        sk_seed: &SkSeed<Self::N>,
-        adrs: &address::WotsHash,
-    ) -> WotsSig<Self> {
-        let msg = base_2b::<Self::WotsMsgLen, U<LOG_W>>(m.as_slice());
-        let csum = msg.iter().map(|&x| (1 << LOG_W) - 1 - x).sum::<u16>() << 4; // Algorithm 6 Line 9
-
-        let csum_bytes = csum.to_be_bytes();
-        let csum_chunks = base_2b::<U<CK_LEN>, U<LOG_W>>(&csum_bytes);
-        let mut msg_csum = msg.iter().chain(csum_chunks.iter());
-
-        let mut sig = Array::<Array<u8, Self::N>, Self::WotsSigLen>::default();
-        self.prf_sk_chains(sk_seed, &adrs.prf_adrs(), &mut sig);
-
-        let start = Array::<u32, Self::WotsSigLen>::default();
-        let steps = Array::<u32, Self::WotsSigLen>::from_fn(|_| {
-            u32::from(*msg_csum.next().expect("one chunk per chain"))
-        });
-        self.f_chains(adrs, &mut sig, &start, &steps);
-
-        WotsSig(sig)
-    }
-
-    fn wots_pk_from_sig(
-        &self,
-        sig: &WotsSig<Self>,
-        m: &Array<u8, Self::N>,
-        adrs: &address::WotsHash,
-    ) -> Array<u8, Self::N> {
+    /// The base-`W` digits of a message and its checksum: the position at which each chain is signed
+    /// (Algorithm 7 lines 1 to 7).
+    fn wots_digits(m: &Array<u8, Self::N>) -> Array<u32, Self::WotsSigLen> {
         let msg = base_2b::<Self::WotsMsgLen, U<LOG_W>>(m.as_slice());
         let csum = msg.iter().map(|&x| (1 << LOG_W) - 1 - x).sum::<u16>() << 4; // TODO: remove magic 4
         let csum_bytes = csum.to_be_bytes();
         let csum_chunks = base_2b::<U<CK_LEN>, U<LOG_W>>(&csum_bytes);
         let mut msg_csum = msg.iter().chain(csum_chunks.iter());
 
-        let start = Array::<u32, Self::WotsSigLen>::from_fn(|_| {
-            u32::from(*msg_csum.next().expect("one chunk per chain"))
-        });
-        let steps = Array::<u32, Self::WotsSigLen>::from_fn(|i| W - 1 - start[i]);
+        Array::from_fn(|_| u32::from(*msg_csum.next().expect("one chunk per chain")))
+    }
 
-        let mut tmp = sig.0.clone();
-        self.f_chains(adrs, &mut tmp, &start, &steps);
+    /// Computes the secret values of consecutive keys, the first of which has key pair address
+    /// `first`.
+    fn wots_secrets_many(
+        &self,
+        sk_seed: &SkSeed<Self::N>,
+        adrs: &address::WotsHash,
+        first: u32,
+        keys: &mut [Chains<Self>],
+    ) {
+        self.prf_sk_many(
+            sk_seed,
+            &adrs.prf_adrs(),
+            |adrs, i| {
+                adrs.key_pair_adrs
+                    .set(first + index(i / Self::WotsSigLen::USIZE));
+                adrs.chain_adrs.set(index(i % Self::WotsSigLen::USIZE));
+            },
+            Array::slice_as_flattened_mut(keys),
+        );
+    }
 
-        self.t(&adrs.pk_adrs(), &tmp)
+    /// Advances the chains of consecutive keys: chain `i` of key `k` through `range(k, i)`.
+    fn wots_chains_many(
+        &self,
+        adrs: &address::WotsHash,
+        first: u32,
+        range: impl Fn(usize, usize) -> Range<u32>,
+        keys: &mut [Chains<Self>],
+    ) {
+        self.f_chains(
+            adrs,
+            |adrs, i| {
+                adrs.key_pair_adrs
+                    .set(first + index(i / Self::WotsSigLen::USIZE));
+                adrs.chain_adrs.set(index(i % Self::WotsSigLen::USIZE));
+            },
+            |i| range(i / Self::WotsSigLen::USIZE, i % Self::WotsSigLen::USIZE),
+            Array::slice_as_flattened_mut(keys),
+        );
+    }
+
+    /// Compresses the chain ends of consecutive keys to their public keys.
+    fn wots_compress_many(
+        &self,
+        adrs: &address::WotsHash,
+        first: u32,
+        keys: &[Chains<Self>],
+        pks: &mut [Array<u8, Self::N>],
+    ) {
+        self.t_many(
+            &adrs.pk_adrs(),
+            |adrs, key| adrs.key_pair_adrs.set(first + index(key)),
+            keys,
+            pks,
+        );
+    }
+
+    /// Algorithm 6 for `pks.len()` consecutive keys, at most [`KEYS`], the first of which has key
+    /// pair address `first`.
+    fn wots_pk_gen_many(
+        &self,
+        sk_seed: &SkSeed<Self::N>,
+        adrs: &address::WotsHash,
+        first: u32,
+        pks: &mut [Array<u8, Self::N>],
+    ) {
+        let mut keys: [Chains<Self>; KEYS] = core::array::from_fn(|_| Array::default());
+        let keys = &mut keys[..pks.len()];
+        self.wots_secrets_many(sk_seed, adrs, first, keys);
+        self.wots_chains_many(adrs, first, |_, _| 0..W - 1, keys);
+        self.wots_compress_many(adrs, first, keys, pks);
+    }
+
+    /// Computes the same public keys as [`Self::wots_pk_gen_many`], and the signature of `m` with
+    /// key `signer`, counted from `first` (Algorithm 7).
+    ///
+    /// The chains of the signer pass through the signature on their way to the public key.
+    fn wots_sign_pk_gen_many(
+        &self,
+        m: &Array<u8, Self::N>,
+        signer: usize,
+        sk_seed: &SkSeed<Self::N>,
+        adrs: &address::WotsHash,
+        first: u32,
+        pks: &mut [Array<u8, Self::N>],
+    ) -> WotsSig<Self> {
+        let digits = Self::wots_digits(m);
+        let mut keys: [Chains<Self>; KEYS] = core::array::from_fn(|_| Array::default());
+        let keys = &mut keys[..pks.len()];
+        self.wots_secrets_many(sk_seed, adrs, first, keys);
+
+        let signed = |key, chain| {
+            if key == signer {
+                0..digits[chain]
+            } else {
+                0..W - 1
+            }
+        };
+        self.wots_chains_many(adrs, first, signed, keys);
+        let sig = WotsSig(keys[signer].clone());
+        self.wots_chains_many(
+            adrs,
+            first + index(signer),
+            |_, chain| digits[chain]..W - 1,
+            &mut keys[signer..=signer],
+        );
+
+        self.wots_compress_many(adrs, first, keys, pks);
+        sig
+    }
+
+    /// Algorithm 6
+    fn wots_pk_gen(
+        &self,
+        sk_seed: &SkSeed<Self::N>,
+        adrs: &address::WotsHash,
+    ) -> Array<u8, Self::N> {
+        let first = adrs.key_pair_adrs.get();
+        let mut key = [Array::default()];
+        self.wots_secrets_many(sk_seed, adrs, first, &mut key);
+        self.wots_chains_many(adrs, first, |_, _| 0..W - 1, &mut key);
+        self.t(&adrs.pk_adrs(), &key[0])
+    }
+
+    /// Algorithm 7
+    fn wots_sign(
+        &self,
+        m: &Array<u8, Self::N>,
+        sk_seed: &SkSeed<Self::N>,
+        adrs: &address::WotsHash,
+    ) -> WotsSig<Self> {
+        let first = adrs.key_pair_adrs.get();
+        let digits = Self::wots_digits(m);
+        let mut key = [Array::default()];
+        self.wots_secrets_many(sk_seed, adrs, first, &mut key);
+        self.wots_chains_many(adrs, first, |_, chain| 0..digits[chain], &mut key);
+        let [sig] = key;
+        WotsSig(sig)
+    }
+
+    /// Algorithm 8
+    fn wots_pk_from_sig(
+        &self,
+        sig: &WotsSig<Self>,
+        m: &Array<u8, Self::N>,
+        adrs: &address::WotsHash,
+    ) -> Array<u8, Self::N> {
+        let first = adrs.key_pair_adrs.get();
+        let digits = Self::wots_digits(m);
+        let mut key = [sig.0.clone()];
+        self.wots_chains_many(adrs, first, |_, chain| digits[chain]..W - 1, &mut key);
+        self.t(&adrs.pk_adrs(), &key[0])
     }
 }
 #[cfg(test)]
