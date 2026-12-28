@@ -1,3 +1,6 @@
+mod lanes;
+
+use self::lanes::{Chains, Compress, IsParallel, Many, to_words};
 use core::{fmt::Debug, ops::Range};
 
 use crate::address::{Address, WotsHash};
@@ -12,211 +15,11 @@ use digest::{ExtendableOutput, Update};
 use hybrid_array::typenum::consts::{U16, U30, U32};
 use hybrid_array::typenum::{U24, U34, U39, U42, U47, U49};
 use hybrid_array::{Array, ArraySize};
-use keccak::{Backend, BackendClosure, Keccak, ParState1600, State1600};
-use typenum::{U, Unsigned};
+use keccak::Keccak;
+use typenum::U;
 
 #[cfg(feature = "pkcs8")]
 use const_oid::db::fips205;
-
-/// SHAKE256 rate in bytes.
-const RATE: usize = 136;
-
-/// Absorbs `PK.seed || ADRS || M1 || M2` with the SHAKE256 padding into a fresh Keccak state.
-///
-/// The input is at most 4 * 32 = 128 bytes, so it always fits in a single block.
-fn absorb(pk_seed: &[u8], adrs: &[u8], m1: &[u8], m2: &[u8]) -> State1600 {
-    let mut block = [0u8; RATE];
-    let (seed_end, adrs_end) = (pk_seed.len(), pk_seed.len() + adrs.len());
-    let (m1_end, len) = (adrs_end + m1.len(), adrs_end + m1.len() + m2.len());
-    block[..seed_end].copy_from_slice(pk_seed);
-    block[seed_end..adrs_end].copy_from_slice(adrs);
-    block[adrs_end..m1_end].copy_from_slice(m1);
-    block[m1_end..len].copy_from_slice(m2);
-    block[len] = 0x1f;
-    block[RATE - 1] |= 0x80;
-
-    let mut state = State1600::default();
-    for (word, &chunk) in state.iter_mut().zip(block.as_chunks::<8>().0) {
-        *word = u64::from_le_bytes(chunk);
-    }
-    state
-}
-
-/// Writes the first `N` bytes of SHAKE256 output from a permuted Keccak state.
-fn squeeze<N: ArraySize>(state: &State1600, out: &mut Array<u8, N>) {
-    for (chunk, word) in out.chunks_mut(8).zip(state.iter()) {
-        chunk.copy_from_slice(&word.to_le_bytes()[..chunk.len()]);
-    }
-}
-
-/// Independent single-block hashes, as many at a time as the backend supports.
-/// Each input is absorbed before its output slot is overwritten.
-struct Many<'a, N: ArraySize, F> {
-    absorb_one: F,
-    out: &'a mut [Array<u8, N>],
-}
-
-impl<N: ArraySize, F: FnMut(usize, &Array<u8, N>) -> State1600> BackendClosure for Many<'_, N, F> {
-    #[inline(always)]
-    #[allow(clippy::inline_always)]
-    fn call_once<B: Backend>(mut self) {
-        let par_f1600 = B::get_par_f1600();
-        let mut states = ParState1600::<B>::default();
-        let mut first = 0;
-
-        for group in self.out.chunks_mut(B::ParSize1600::USIZE) {
-            for (i, (state, out)) in states.iter_mut().zip(group.iter()).enumerate() {
-                *state = (self.absorb_one)(first + i, out);
-            }
-            par_f1600(&mut states);
-            for (state, out) in states.iter().zip(group.iter_mut()) {
-                squeeze(state, out);
-            }
-            first += group.len();
-        }
-    }
-}
-
-/// Hashes of messages that have the same length and can take several blocks, as many at a time as the
-/// backend supports.
-struct Compress<'a, N: ArraySize, L: ArraySize, A, F> {
-    pk_seed: &'a [u8],
-    adrs: &'a A,
-    at: F,
-    messages: &'a [Array<Array<u8, N>, L>],
-    out: &'a mut [Array<u8, N>],
-}
-
-impl<N, L, A, F> BackendClosure for Compress<'_, N, L, A, F>
-where
-    N: ArraySize,
-    L: ArraySize,
-    A: Address + Clone,
-    F: Fn(&mut A, usize),
-{
-    #[inline(always)]
-    #[allow(clippy::inline_always)]
-    fn call_once<B: Backend>(self) {
-        let par_f1600 = B::get_par_f1600();
-        let width = B::ParSize1600::USIZE;
-
-        let groups = self.messages.chunks(width).zip(self.out.chunks_mut(width));
-        for (group, (messages, out)) in groups.enumerate() {
-            let mut states = ParState1600::<B>::default();
-            let addresses: Array<A, B::ParSize1600> = Array::from_fn(|i| {
-                let mut adrs = self.adrs.clone();
-                (self.at)(&mut adrs, group * width + i.min(messages.len() - 1));
-                adrs
-            });
-            let mut inputs: Array<_, B::ParSize1600> = Array::from_fn(|i| {
-                let message = messages.get(i).map_or(&[][..], Array::as_flattened);
-                [self.pk_seed, addresses[i].as_ref(), message]
-                    .into_iter()
-                    .flat_map(|part| part.as_chunks::<8>().0)
-                    .map(|word| u64::from_le_bytes(*word))
-                    .chain([0x1f])
-            });
-
-            let words = (self.pk_seed.len() + size_of::<A>() + N::USIZE * L::USIZE) / 8 + 1;
-            let blocks = words.div_ceil(RATE / 8);
-            for block in 1..=blocks {
-                for (state, input) in states.iter_mut().zip(&mut inputs) {
-                    for (word, input) in state[..RATE / 8].iter_mut().zip(input) {
-                        *word ^= input;
-                    }
-                    if block == blocks {
-                        state[RATE / 8 - 1] ^= 1 << 63;
-                    }
-                }
-                par_f1600(&mut states);
-            }
-
-            for (state, out) in states.iter().zip(out) {
-                squeeze(state, out);
-            }
-        }
-    }
-}
-
-/// A WOTS+ chain being advanced in one of the parallel Keccak states.
-struct Lane {
-    chain: usize,
-    adrs: WotsHash,
-    positions: Range<u32>,
-}
-
-/// Advances WOTS+ chains, as many at a time as the backend supports.
-///
-/// Each parallel state advances one chain by one step per permutation. A state whose chain is
-/// finished picks up the next pending chain, so chains of different lengths keep the states full.
-struct Chains<'a, N: ArraySize, A, R> {
-    pk_seed: &'a [u8],
-    adrs: &'a WotsHash,
-    at: A,
-    range: R,
-    vals: &'a mut [Array<u8, N>],
-}
-
-impl<N: ArraySize, A, R> BackendClosure for Chains<'_, N, A, R>
-where
-    A: Fn(&mut WotsHash, usize),
-    R: Fn(usize) -> Range<u32>,
-{
-    #[inline(always)]
-    #[allow(clippy::inline_always)]
-    fn call_once<B: Backend>(self) {
-        let par_f1600 = B::get_par_f1600();
-        let mut states = ParState1600::<B>::default();
-        let mut lanes = Array::<Option<Lane>, B::ParSize1600>::default();
-        let mut next = 0;
-
-        loop {
-            let mut busy = false;
-            for (lane, state) in lanes.iter_mut().zip(states.iter_mut()) {
-                if lane.is_none() {
-                    while next < self.vals.len() && (self.range)(next).is_empty() {
-                        next += 1;
-                    }
-                    if next < self.vals.len() {
-                        let mut adrs = self.adrs.clone();
-                        (self.at)(&mut adrs, next);
-                        *lane = Some(Lane {
-                            chain: next,
-                            adrs,
-                            positions: (self.range)(next),
-                        });
-                        next += 1;
-                    }
-                }
-                if let Some(lane) = lane {
-                    lane.adrs.hash_adrs.set(lane.positions.start);
-                    *state = absorb(
-                        self.pk_seed,
-                        lane.adrs.as_ref(),
-                        &self.vals[lane.chain],
-                        &[],
-                    );
-                    busy = true;
-                }
-            }
-            if !busy {
-                break;
-            }
-
-            par_f1600(&mut states);
-
-            for (slot, state) in lanes.iter_mut().zip(states.iter()) {
-                if let Some(lane) = slot {
-                    squeeze(state, &mut self.vals[lane.chain]);
-                    lane.positions.start += 1;
-                    if lane.positions.is_empty() {
-                        *slot = None;
-                    }
-                }
-            }
-        }
-    }
-}
 
 /// Implementation of the component hash functions using SHAKE256
 ///
@@ -345,16 +148,8 @@ where
 
     fn hashes_in_parallel(&self) -> bool {
         // Ask the selected backend so this also works with runtime dispatch.
-        struct IsParallel<'a>(&'a mut bool);
-
-        impl BackendClosure for IsParallel<'_> {
-            fn call_once<B: Backend>(self) {
-                *self.0 = B::ParSize1600::USIZE > 1;
-            }
-        }
-
         let mut parallel = false;
-        self.keccak.with_backend(IsParallel(&mut parallel));
+        self.keccak.with_lanes(IsParallel(&mut parallel));
         parallel
     }
 
@@ -365,16 +160,13 @@ where
         at: impl Fn(&mut A, usize),
         out: &mut [Array<u8, Self::N>],
     ) {
-        let mut adrs = adrs.clone();
-        self.keccak.with_backend(Many {
-            absorb_one: |i, _: &Array<u8, N>| {
-                at(&mut adrs, i);
-                absorb(
-                    &self.pk_seed[..N::USIZE],
-                    adrs.as_ref(),
-                    sk_seed.as_ref(),
-                    &[],
-                )
+        self.keccak.with_lanes(Many {
+            pk_seed: &self.pk_seed[..N::USIZE],
+            adrs,
+            values: 1,
+            input: |adrs: &mut A, i, _: &_| {
+                at(adrs, i);
+                to_words::<4>(sk_seed.as_ref())
             },
             out,
         });
@@ -386,11 +178,13 @@ where
         at: impl Fn(&mut A, usize),
         vals: &mut [Array<u8, Self::N>],
     ) {
-        let mut adrs = adrs.clone();
-        self.keccak.with_backend(Many {
-            absorb_one: |i, node: &Array<u8, N>| {
-                at(&mut adrs, i);
-                absorb(&self.pk_seed[..N::USIZE], adrs.as_ref(), node, &[])
+        self.keccak.with_lanes(Many {
+            pk_seed: &self.pk_seed[..N::USIZE],
+            adrs,
+            values: 1,
+            input: |adrs: &mut A, i, val: &Array<u8, N>| {
+                at(adrs, i);
+                to_words::<4>(val)
             },
             out: vals,
         });
@@ -402,11 +196,16 @@ where
         at: impl Fn(&mut A, usize) -> HInput<'a, Self::N>,
         out: &mut [Array<u8, Self::N>],
     ) {
-        let mut adrs = adrs.clone();
-        self.keccak.with_backend(Many {
-            absorb_one: |i, node: &Array<u8, N>| {
-                let (left, right) = at(&mut adrs, i).children(node);
-                absorb(&self.pk_seed[..N::USIZE], adrs.as_ref(), left, right)
+        self.keccak.with_lanes(Many {
+            pk_seed: &self.pk_seed[..N::USIZE],
+            adrs,
+            values: 2,
+            input: |adrs: &mut A, i, node: &Array<u8, N>| {
+                let (left, right) = at(adrs, i).children(node);
+                let mut children = to_words::<8>(left);
+                children[N::USIZE / 8..][..N::USIZE / 8]
+                    .copy_from_slice(&to_words::<4>(right)[..N::USIZE / 8]);
+                children
             },
             out,
         });
@@ -419,7 +218,7 @@ where
         m: &[Array<Array<u8, Self::N>, L>],
         out: &mut [Array<u8, Self::N>],
     ) {
-        self.keccak.with_backend(Compress {
+        self.keccak.with_lanes(Compress {
             pk_seed: &self.pk_seed[..N::USIZE],
             adrs,
             at,
@@ -435,7 +234,7 @@ where
         range: impl Fn(usize) -> Range<u32>,
         vals: &mut [Array<u8, Self::N>],
     ) {
-        self.keccak.with_backend(Chains {
+        self.keccak.with_lanes(Chains {
             pk_seed: &self.pk_seed[..N::USIZE],
             adrs,
             at,

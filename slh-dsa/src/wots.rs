@@ -7,7 +7,7 @@ use typenum::{Unsigned, generic_const_mappings::U};
 // But the FIPS standard uses the same values for all parameter sets
 // So we make these global consts for simplicity
 const LOG_W: usize = 4;
-const W: u32 = 16;
+pub(crate) const W: u32 = 16;
 const CK_LEN: usize = 3; // Length of a checksum in chunks
 
 /// Keys generated together. Eight fill the widest parallel backend when the keys are compressed.
